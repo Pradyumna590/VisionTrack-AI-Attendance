@@ -1,0 +1,55 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual Environments & Local Secrets
+venv/
+.venv/
+env/
+.env
+.env.*
+!.env.example
+
+# Firebase / Cloud Credentials (NEVER COMMIT)
+serviceAccountKey.json
+*firebase*adminsdk*.json
+
+# Local Database, Embeddings & Backups (Personal Student Data)
+database/attendance.db
+database/attendance.db-wal
+database/attendance.db-shm
+database/embeddings.pkl
+database/backups/
+*.db
+*.db-wal
+*.db-shm
+*.pkl
+
+# Keep the lightweight 232KB YuNet neural detector model tracked
+!database/face_detection_yunet_2023mar.onnx
+
+# Student Face Photos (Personal Biometric Data — DO NOT COMMIT)
+faces/
+
+# Exported Reports
+exports/
+*.csv
+*.xlsx
+
+# Large Local Binaries
+cloudflared.exe
+*.exe
+
+# Node / Vite Frontend Build Artifacts (static/ holds the served bundle)
+node_modules/
+next_frontend/node_modules/
+next_frontend/dist/
+
+# Logs & Editor Files
+*.log
+.streamlit/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
