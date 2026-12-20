@@ -7,13 +7,32 @@ Full-stack AI-powered college attendance management system built with **FastAPI*
 ## Key Features
 
 - **Zero Ghost-Box Face Detection:** OpenCV **YuNet** neural face detector (`score_threshold=0.78`) — bounding boxes only appear when a real person is on screen.
-- **Neural Anti-Spoofing (Photo & Screen Defense):** Dual-scale **MiniFASNetV2 (2.7x) + MiniFASNetV1SE (4.0x)** CNN ensemble + physical bezel/glare/moiré checks block phone screens, tablets, and printed photos before identity matching runs.
-- **Strict Class / Section / Year / Batch Isolation:** Enforces exact matching on **Course + Department/Section + Year (UG/PG) + Academic Year** across both the live camera HUD and SQLite database layer; students from other classes are clearly flagged as **`NOT THIS CLASS / OTHER CLASS`** and never marked.
+- **Fail-Closed Neural Anti-Spoofing (Live & Enrollment):** Dual-scale **MiniFASNetV2 (2.7x) + MiniFASNetV1SE (4.0x)** CNN ensemble + physical bezel/glare/moiré checks block phone screens, tablets, and printed photos during both **live attendance** and **student enrollment**. If the neural anti-spoofing engine is unavailable, liveness checks **fail closed** instead of approving unverified frames.
+- **Strict Class / Section / Year / Batch & Subject Isolation:** Enforces exact matching on **Course + Department/Section + Year (UG/PG) + Academic Year** plus section-to-subject mappings across both the live camera HUD and SQLite database layer; students from other classes are clearly flagged as **`NOT THIS CLASS / OTHER CLASS`** and never marked.
 - **Live Session Command Center:** Real-time **Present / Late / Still Absent** cohort roster with 1-click manual mark, **Security Alerts** audit log (spoof + wrong-class attempts), **Sound On / Muted** toggle, **Auto-Stop** idle protection, **Per-Face Multi-Student Tracking**, and a **Session End Summary** with 1-click CSV export.
-- **Role-Based Portals (JWT + RBAC):**
-  - **Admin:** Full management (Students + Browser Face Enrollment, Faculty & Class/Subject Mappings, Subjects, Sections, Metadata, Live Session, Manual Attendance, Timetables, Analytics + Defaulter Hub, Logs, CSV/Excel/Summary Exports, PDF Transcripts, Settings, ZIP Backup/Restore).
-  - **Faculty:** Scoped strictly to assigned classes and subjects (Live Session, Manual Attendance, Timetables, Analytics, Defaulters -> real urgent Notice Board warnings, Logs, Exports, Reports).
-  - **Student:** Personal Dashboard, Notice Board with read tracking, Class Schedule, Subject-wise Attendance, Check-in History, Calendar, and Official PDF Transcript with QR verification.
+- **Cryptographically Signed PDF Transcripts:** Official attendance transcripts embed an **HMAC-SHA256 signed QR verification URL** verifiable at `GET /api/reports/verify?token=...` (HTML & JSON).
+- **Hardened Authentication & Scoped RBAC:**
+  - **Admin:** Full institutional management (Students + Browser Face Enrollment, Faculty & Class/Subject Mappings, Subjects, Sections, Metadata, Live Session, Manual Attendance, Timetables, Analytics + Defaulter Hub, Logs, CSV/Excel/Summary Exports, PDF Transcripts, Settings, Validated ZIP Backup/Restore).
+  - **Faculty:** Scoped strictly to assigned classes and subjects across student views/edits, live sessions, rosters, manual attendance, defaulters, incidents, logs, exports, and PDF reports. Permanent student deletion is restricted to Admins.
+  - **Student:** Personal Dashboard, Notice Board with read tracking, Class Schedule, Subject-wise Attendance, Check-in History, Calendar, and HMAC-SHA256 Verified PDF Transcripts.
+
+---
+
+## Security & Privacy Architecture
+
+- **No Hardcoded Public Secret:** JWT signing keys load from `JWT_SECRET_KEY` (or `.env`); if unset, a unique 256-bit secret is auto-generated locally in gitignored `database/.jwt_secret`.
+- **Strict Password Verification & Rate Limiting:** Constant-time PBKDF2-HMAC-SHA256 password verification (`hmac.compare_digest`), sliding-window login rate limiting (`429 Too Many Requests` after 5 failed attempts / 5 min), password complexity enforcement (`>= 8` chars with letter & number), and immediate JWT revocation via `token_version` whenever a password is changed.
+- **Protected Media & Camera Streams:** Student face thumbnails (`/api/faces/{roll_no}/{filename}`) and live camera streams (`/video_feed`, `/enrollment_feed`) require valid authentication and role/class authorization.
+- **Safe JSON Embeddings & Validated Backups:** Face embeddings are stored in validated JSON (`database/embeddings.json`) instead of unsafe `pickle` files. Backup restore strictly allowlists and validates each ZIP member (SQLite magic header, JSON embedding schema, decodable face images) to prevent Zip Slip, arbitrary file overwrite, and deserialization RCE.
+- **Server-Enforced Recognition Policy:** The canonical ArcFace cosine-distance threshold (`0.53`, configurable by Admin in Settings) and anti-spoofing toggle are enforced solely on the server; per-request client overrides are ignored.
+- **Biometric Data & Deletion Notice:** Face images (`faces/`) and embeddings (`database/embeddings.json`) are stored locally on disk unencrypted by default and excluded from Git. Deleting a student via Admin Management permanently removes their SQLite record, login credentials, face embeddings, and thumbnail directory. For production deployments, run behind HTTPS, enable disk-level encryption, and collect institutional student consent prior to enrollment.
+
+---
+
+## Known Limitations
+
+- **Single Active Session at a Time:** The current backend tracks one global active live session (`active_session_id`) per server instance; running concurrent classrooms requires separate backend instances or future multi-session partitioning.
+- **Recognition & Spoof Accuracy:** Accuracy has not been formally benchmarked on an institutional dataset in this repo and depends on camera resolution, front-facing lighting, and enrollment photo quality. ArcFace cosine threshold defaults to `0.53` (tunable in Admin Settings).
 
 ---
 
@@ -23,15 +42,18 @@ Full-stack AI-powered college attendance management system built with **FastAPI*
 VisionTrack_Project/
 ├── fastapi_app.py            # FastAPI backend & REST APIs (serves static/ frontend)
 ├── detect.py                 # OpenCV YuNet neural face detector (+ Haar fallback)
-├── liveness.py               # MiniFASNetV2 + MiniFASNetV1SE neural anti-spoofing
+├── liveness.py               # Fail-closed MiniFASNetV2 + MiniFASNetV1SE anti-spoofing
 ├── recognize.py              # ArcFace embedding extraction & recognition pipeline
-├── enroll.py                 # Student face enrollment (browser & local USB camera)
-├── face_db.py                # Vectorized BLAS cosine similarity face matcher
+├── enroll.py                 # Liveness-gated student face enrollment
+├── face_db.py                # JSON embeddings store & vectorized cosine matcher
 ├── models.py                 # Storage router (SQLite local / optional Firebase)
-├── models_sqlite.py          # SQLite schema, cohort matching, attendance & audit logs
-├── pdf_generator.py          # ReportLab official PDF transcript & QR generator
-├── auth.py                   # PBKDF2 password hashing & JWT authentication
-├── config.py                 # Paths, defaults, JSON settings & auto-backup
+├── models_sqlite.py          # SQLite schema, cohort & subject-mapping checks, audit logs
+├── pdf_generator.py          # ReportLab PDF transcript & HMAC-SHA256 QR generator
+├── auth.py                   # PBKDF2 hashing, JWT tokens, token revocation & HMAC QR signing
+├── config.py                 # Paths, canonical threshold (0.53), settings & auto-backup
+├── tests/                    # Automated pytest security, RBAC, liveness & QR test suite
+├── .github/workflows/ci.yml  # GitHub Actions CI (syntax check, pytest, React build)
+├── Dockerfile                # Multi-stage container build (Vite + FastAPI)
 ├── start_app.bat             # One-click Windows launcher
 ├── requirements.txt          # Python dependencies
 ├── .env.example              # Environment variable template
@@ -44,22 +66,30 @@ VisionTrack_Project/
 
 ## Quick Start
 
-### 1. Install Python Dependencies
+### 1. Local Python Setup
 ```bash
 pip install -r requirements.txt
 ```
+Copy `.env.example` to `.env` and set a strong `JWT_SECRET_KEY` before deploying.
 
-### 2. (Optional) Configure Environment Variables
-Copy `.env.example` to `.env` and set a strong `JWT_SECRET_KEY` before deploying to production.
+Run the server:
+```bash
+python fastapi_app.py
+```
+Open **http://127.0.0.1:8000** in your browser.
+On a fresh database, an initial `admin` account is seeded — change its password immediately via **Settings -> Change Password**.
 
-### 3. Run the Application
-- **Windows one-click:** Double-click `start_app.bat`
-- **Command line:**
-  ```bash
-  python fastapi_app.py
-  ```
-- Open **http://127.0.0.1:8000** in your browser.
-- Default initial admin login on a fresh database: `admin` / `admin123` *(change immediately via **Settings -> Change Password**)*.
+### 2. Docker Deployment
+```bash
+docker build -t visiontrack-ai .
+docker run -p 8000:8000 -e JWT_SECRET_KEY="$(openssl rand -hex 32)" visiontrack-ai
+```
+
+### 3. Running Automated Tests
+```bash
+pytest -v
+```
+Tests run against a fully isolated temporary SQLite database and never modify your local `database/attendance.db`.
 
 ### 4. Rebuilding the Frontend (Optional, for UI edits)
 ```bash
@@ -81,4 +111,5 @@ Then copy `next_frontend/dist/*` into `static/`.
 | Face Recognition | ArcFace (via DeepFace / TensorFlow) |
 | Anti-Spoofing | Silent-Face-Anti-Spoofing (`MiniFASNetV2` + `MiniFASNetV1SE` via PyTorch) |
 | Database | SQLite (WAL mode) + optional Firebase Firestore |
-| Reporting | ReportLab PDF + OpenPyXL Excel + CSV |
+| Reporting & Verification | ReportLab PDF + HMAC-SHA256 Signed QR + OpenPyXL Excel + CSV |
+| Testing & CI | Pytest + FastAPI TestClient + GitHub Actions + Docker |

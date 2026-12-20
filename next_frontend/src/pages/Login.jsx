@@ -64,21 +64,7 @@ export default function Login({ theme, setTheme }) {
   const selectRole = (roleId) => {
     setSelectedRole(roleId);
     setError('');
-    if (roleId === 'admin') {
-      setForm({ username: 'admin', password: 'admin123' });
-    } else {
-      setForm({ username: '', password: '' });
-    }
-  };
-
-  const useDemoAccount = () => {
-    if (selectedRole === 'admin') {
-      setForm({ username: 'admin', password: 'admin123' });
-    } else if (selectedRole === 'teacher') {
-      setForm({ username: 'teacher9', password: 'teacher9' });
-    } else {
-      setForm({ username: '100525742404', password: '100525742404' });
-    }
+    setForm({ username: '', password: '' });
   };
 
   const currentRole = ROLES.find(r => r.id === selectedRole) || ROLES[0];
@@ -285,19 +271,6 @@ export default function Login({ theme, setTheme }) {
                 )}
               </button>
             </form>
-
-            <div className="vt-or-divider">
-              <span>or</span>
-            </div>
-
-            <button
-              type="button"
-              className="vt-demo-account-btn"
-              onClick={useDemoAccount}
-            >
-              <User size={16} />
-              <span>Use Demo Account</span>
-            </button>
 
             <div className="vt-auth-card-footer">
               <Shield size={13} className="vt-footer-shield" />

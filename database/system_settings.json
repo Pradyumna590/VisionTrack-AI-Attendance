@@ -1,6 +1,6 @@
 {
   "model_name": "ArcFace",
-  "threshold": 0.55,
+  "threshold": 0.53,
   "frame_skip": 4,
   "cooldown_sec": 5,
   "num_captures": 10,

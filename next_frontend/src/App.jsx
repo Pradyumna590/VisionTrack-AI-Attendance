@@ -24,24 +24,24 @@ import ClassSchedule from './pages/ClassSchedule';
 import NoticeBoard from './pages/NoticeBoard';
 
 const NAV = [
-  { id: 'dashboard',        label: 'Dashboard',       icon: LayoutDashboard, roles: ['admin','teacher','student'] },
-  { id: 'notices',          label: 'Notice Board',    icon: Bell,            roles: ['admin','teacher','student'] },
-  { id: 'admin_panel',      label: 'Management',       icon: ShieldCheck,     roles: ['admin'] },
-  { id: 'session',          label: 'Live Session',     icon: Camera,          roles: ['admin','teacher'] },
-  { id: 'manual',           label: 'Manual Attendance',icon: ClipboardEdit,   roles: ['admin','teacher'] },
-  { id: 'class_schedule',   label: 'Class Schedule',   icon: Calendar,        roles: ['admin','teacher','student'] },
-  { id: 'analytics',        label: 'Analytics',        icon: BarChart2,       roles: ['admin','teacher'] },
-  { id: 'my_attendance',    label: 'My Attendance',    icon: BookMarked,      roles: ['student'] },
-  { id: 'logs',             label: 'Attendance Logs',  icon: History,         roles: ['admin','teacher','student'] },
-  { id: 'export',           label: 'Export',           icon: Download,        roles: ['admin','teacher'] },
-  { id: 'report_card',      label: 'Attendance Reports', icon: FileUser,      roles: ['admin','teacher','student'] },
-  { id: 'settings',         label: 'Settings',         icon: Settings,        roles: ['admin','teacher','student'] },
+  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, roles: ['admin', 'teacher', 'student'] },
+  { id: 'notices', label: 'Notice Board', icon: Bell, roles: ['admin', 'teacher', 'student'] },
+  { id: 'admin_panel', label: 'Management', icon: ShieldCheck, roles: ['admin'] },
+  { id: 'session', label: 'Live Session', icon: Camera, roles: ['admin', 'teacher'] },
+  { id: 'manual', label: 'Manual Attendance', icon: ClipboardEdit, roles: ['admin', 'teacher'] },
+  { id: 'class_schedule', label: 'Class Schedule', icon: Calendar, roles: ['admin', 'teacher', 'student'] },
+  { id: 'analytics', label: 'Analytics', icon: BarChart2, roles: ['admin', 'teacher'] },
+  { id: 'my_attendance', label: 'My Attendance', icon: BookMarked, roles: ['student'] },
+  { id: 'logs', label: 'Attendance Logs', icon: History, roles: ['admin', 'teacher', 'student'] },
+  { id: 'export', label: 'Export', icon: Download, roles: ['admin', 'teacher'] },
+  { id: 'report_card', label: 'Attendance Reports', icon: FileUser, roles: ['admin', 'teacher', 'student'] },
+  { id: 'settings', label: 'Settings', icon: Settings, roles: ['admin', 'teacher', 'student'] },
 ];
 
 const ROLE_ICONS = { admin: ShieldCheck, teacher: UserCheck, student: GraduationCap };
 
 function App() {
-  const { user, logout, authFetch } = useAuth();
+  const { user, login, logout, authFetch } = useAuth();
   const [theme, setTheme] = useState(() => localStorage.getItem('theme') || 'dark');
   const [tab, setTab] = useState('dashboard');
   const [tabParams, setTabParams] = useState(null);
@@ -111,18 +111,18 @@ function App() {
 
   const renderPage = () => {
     switch (tab) {
-      case 'dashboard':     return <Dashboard stats={stats} user={user} authFetch={authFetch} setTab={handleTabChange} />;
-      case 'notices':       return <NoticeBoard user={user} authFetch={authFetch} toast={toast} onUpdate={fetchAll} />;
-      case 'admin_panel':   return user.role === 'admin' ? <AdminPanel stats={stats} subjects={subjects} onRefresh={fetchAll} toast={toast} authFetch={authFetch} /> : <UnauthorizedNotice />;
-      case 'session':       return ['admin','teacher'].includes(user.role) ? <Session subjects={subjects} stats={stats} toast={toast} authFetch={authFetch} user={user} tabParams={tabParams} /> : <UnauthorizedNotice />;
-      case 'analytics':     return ['admin','teacher'].includes(user.role) ? <Analytics authFetch={authFetch} subjects={subjects} toast={toast} /> : <UnauthorizedNotice />;
-      case 'manual':        return ['admin','teacher'].includes(user.role) ? <ManualAttendance subjects={subjects} students={stats.students || []} toast={toast} authFetch={authFetch} user={user} /> : <UnauthorizedNotice />;
-      case 'report_card':   return <ReportCard user={user} authFetch={authFetch} subjects={subjects} students={stats.students || []} toast={toast} />;
+      case 'dashboard': return <Dashboard stats={stats} user={user} authFetch={authFetch} setTab={handleTabChange} />;
+      case 'notices': return <NoticeBoard user={user} authFetch={authFetch} toast={toast} onUpdate={fetchAll} />;
+      case 'admin_panel': return user.role === 'admin' ? <AdminPanel stats={stats} subjects={subjects} onRefresh={fetchAll} toast={toast} authFetch={authFetch} /> : <UnauthorizedNotice />;
+      case 'session': return ['admin', 'teacher'].includes(user.role) ? <Session subjects={subjects} stats={stats} toast={toast} authFetch={authFetch} user={user} tabParams={tabParams} /> : <UnauthorizedNotice />;
+      case 'analytics': return ['admin', 'teacher'].includes(user.role) ? <Analytics authFetch={authFetch} subjects={subjects} toast={toast} /> : <UnauthorizedNotice />;
+      case 'manual': return ['admin', 'teacher'].includes(user.role) ? <ManualAttendance subjects={subjects} students={stats.students || []} toast={toast} authFetch={authFetch} user={user} /> : <UnauthorizedNotice />;
+      case 'report_card': return <ReportCard user={user} authFetch={authFetch} subjects={subjects} students={stats.students || []} toast={toast} />;
       case 'class_schedule': return <ClassSchedule user={user} subjects={subjects} toast={toast} authFetch={authFetch} setTab={handleTabChange} />;
-      case 'logs':          return <Logs subjects={subjects} students={stats.students || []} toast={toast} authFetch={authFetch} user={user} />;
+      case 'logs': return <Logs subjects={subjects} students={stats.students || []} toast={toast} authFetch={authFetch} user={user} />;
       case 'my_attendance': return user.role === 'student' ? <StudentAttendance user={user} authFetch={authFetch} setTab={handleTabChange} /> : <UnauthorizedNotice />;
-      case 'export':        return ['admin','teacher'].includes(user.role) ? <Export toast={toast} authFetch={authFetch} subjects={subjects} students={stats.students || []} /> : <UnauthorizedNotice />;
-      case 'settings':      return <SettingsPage user={user} toast={toast} authFetch={authFetch} />;
+      case 'export': return ['admin', 'teacher'].includes(user.role) ? <Export toast={toast} authFetch={authFetch} subjects={subjects} students={stats.students || []} /> : <UnauthorizedNotice />;
+      case 'settings': return <SettingsPage user={user} toast={toast} authFetch={authFetch} />;
       default: return <div className="metric-card" style={{ textAlign: 'center', padding: 40 }}>Page not found.</div>;
     }
   };
@@ -139,9 +139,9 @@ function App() {
         <div style={{ flexShrink: 0 }}>
           <div className="sidebar-logo flex-between">
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <img 
-                src={theme === 'light' ? '/assets/visiontrack_logo_light.png' : '/assets/visiontrack_logo_dark.png'} 
-                alt="VisionTrack" 
+              <img
+                src={theme === 'light' ? '/assets/visiontrack_logo_light.png' : '/assets/visiontrack_logo_dark.png'}
+                alt="VisionTrack"
                 style={{ height: '34px', maxWidth: '185px', objectFit: 'contain' }}
               />
             </div>
@@ -170,7 +170,7 @@ function App() {
                 <span>{label}</span>
               </div>
               {id === 'notices' && unreadNotices > 0 && (
-                <span 
+                <span
                   style={{
                     background: '#ef4444',
                     color: '#ffffff',
@@ -242,7 +242,7 @@ function App() {
                 Refreshing…
               </div>
             )}
-            <button 
+            <button
               onClick={() => setShowChangePassword(true)}
               className="btn btn-outline"
               style={{ fontSize: '0.8rem', padding: '6px 12px', display: 'flex', alignItems: 'center', gap: 6, minHeight: 0, height: 34 }}
@@ -264,6 +264,7 @@ function App() {
       {showChangePassword && (
         <ChangePasswordModal
           user={user}
+          login={login}
           authFetch={authFetch}
           toast={toast}
           onClose={() => setShowChangePassword(false)}
@@ -275,7 +276,7 @@ function App() {
   );
 }
 
-function ChangePasswordModal({ onClose, authFetch, toast, user }) {
+function ChangePasswordModal({ onClose, authFetch, toast, user, login }) {
   const [oldPassword, setOldPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -293,8 +294,8 @@ function ChangePasswordModal({ onClose, authFetch, toast, user }) {
       setError('New password and confirm password do not match');
       return;
     }
-    if (newPassword.length < 4) {
-      setError('New password must be at least 4 characters');
+    if (newPassword.trim().length < 8 || !/[A-Za-z]/.test(newPassword) || !/\d/.test(newPassword)) {
+      setError('New password must be at least 8 characters and include both a letter and a number');
       return;
     }
 
@@ -310,7 +311,10 @@ function ChangePasswordModal({ onClose, authFetch, toast, user }) {
       });
       const data = await res.json();
       if (res.ok && data.status === 'ok') {
-        toast('Password updated successfully! Please use your new password next time.', 'success');
+        if (data.access_token && login) {
+          login(user, data.access_token);
+        }
+        toast('Password updated! All previous sessions have been signed out.', 'success');
         onClose();
       } else {
         setError(data.detail || data.message || 'Failed to update password. Please check your current password.');
@@ -326,8 +330,8 @@ function ChangePasswordModal({ onClose, authFetch, toast, user }) {
     <Modal title="🔑 Change Account Password" onClose={onClose}>
       <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
         <div style={{ background: 'var(--bg-sidebar)', padding: '12px 14px', borderRadius: 8, fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-          Logged in as: <strong>{user.name || user.sub}</strong> ({user.role})<br/>
-          <span style={{ fontSize: '0.78rem' }}>Default password matches your Roll No / Teacher Login ID.</span>
+          Logged in as: <strong>{user.name || user.sub}</strong> ({user.role})<br />
+          <span style={{ fontSize: '0.78rem' }}>Use at least 8 characters with both letters and numbers. Changing your password revokes older active sessions.</span>
         </div>
 
         {error && (

@@ -64,7 +64,7 @@ def run_neural_antispoof(full_frame: np.ndarray, face_box: list) -> dict:
     """
     fas = _get_fasnet()
     if fas is None or full_frame is None or face_box is None or len(face_box) < 4:
-        return {"available": False, "label": 1, "real_prob": 0.5, "spoof_prob": 0.5, "p_27": 0.5, "p_40": 0.5}
+        return {"available": False, "label": 0, "real_prob": 0.0, "spoof_prob": 1.0, "p_27": 0.0, "p_40": 0.0}
 
     try:
         import torch
@@ -106,7 +106,7 @@ def run_neural_antispoof(full_frame: np.ndarray, face_box: list) -> dict:
         }
     except Exception as e:
         print(f"[liveness.py] MiniFASNet inference error: {e}")
-        return {"available": False, "label": 1, "real_prob": 0.5, "spoof_prob": 0.5, "p_27": 0.5, "p_40": 0.5}
+        return {"available": False, "label": 0, "real_prob": 0.0, "spoof_prob": 1.0, "p_27": 0.0, "p_40": 0.0}
 
 
 # ── Haar Eye Cascade Setup ───────────────────────────────────────────
@@ -175,12 +175,14 @@ def calculate_eye_aspect_ratio(face_crop: np.ndarray) -> tuple:
             ear_score = 0.88 if (0.12 <= ear_val <= 0.65) else 0.68
             return True, ear_val, ear_score
         else:
-            if eye_var > 30.0:
-                return True, 0.30, 0.82
+            if eye_var > 2500.0:
+                return False, 0.0, 0.15
+            elif eye_var > 30.0:
+                return True, 0.30, 0.72
             elif eye_var > 12.0:
-                return True, 0.28, 0.70
+                return True, 0.28, 0.62
             else:
-                return False, 0.15, 0.50
+                return False, 0.15, 0.35
     except Exception:
         return True, 0.28, 0.75
 
@@ -216,15 +218,15 @@ def check_color_and_screen_glare(face_crop: np.ndarray) -> tuple:
         glare_detected = glare_ratio > 0.22
 
         if glare_ratio > 0.22:
-            color_score = 0.28
+            color_score = 0.22
         elif glare_ratio > 0.14:
-            color_score = 0.52
-        elif color_std > 28.0 and skin_ratio > 0.06:
-            color_score = min(0.98, 0.78 + skin_ratio * 0.22)
-        elif skin_ratio < 0.03:
-            color_score = 0.38
+            color_score = 0.48
+        elif skin_ratio < 0.05:
+            color_score = 0.18
+        elif color_std > 28.0 and skin_ratio > 0.08:
+            color_score = min(0.95, 0.75 + skin_ratio * 0.20)
         else:
-            color_score = min(0.98, 0.78 + skin_ratio * 0.22)
+            color_score = min(0.92, 0.68 + skin_ratio * 0.22)
 
         return round(skin_ratio, 3), round(glare_ratio, 3), round(color_score, 3), glare_detected
     except Exception:
@@ -245,11 +247,13 @@ def calculate_texture_variance(face_crop: np.ndarray) -> tuple:
         if var < 6.0:
             score = 0.15
         elif var < 15.0:
-            score = 0.48
-        elif var > 4500.0:
-            score = 0.40
+            score = 0.45
+        elif var > 2800.0:
+            score = 0.08
+        elif var > 1800.0:
+            score = 0.28
         else:
-            score = min(0.97, max(0.72, 0.72 + (min(var, 2500.0) / 2500.0) * 0.25))
+            score = min(0.95, max(0.70, 0.70 + (min(var, 1500.0) / 1500.0) * 0.25))
 
         return round(var, 1), round(score, 3)
     except Exception:
@@ -364,7 +368,19 @@ def check_face_liveness(face_crop: np.ndarray, strictness: str = "medium", full_
     Physical cues (bezel, moiré, glare, flatness) act as secondary confirmation & diagnostics.
     """
     if face_crop is None or face_crop.size == 0:
-        return {"is_live": True, "score": 1.0, "reason": "No crop"}
+        return {
+            "is_live": False,
+            "score": 0.0,
+            "neural_real_prob": None,
+            "texture_var": 0.0,
+            "ear": 0.0,
+            "skin_ratio": 0.0,
+            "glare_ratio": 0.0,
+            "fft_ratio": 0.0,
+            "moire_score": 0.0,
+            "bezel_lines": 0,
+            "reason": "No face crop provided (fail-closed)"
+        }
 
     h, w = face_crop.shape[:2]
 
@@ -456,28 +472,13 @@ def check_face_liveness(face_crop: np.ndarray, strictness: str = "medium", full_
             "reason": reason
         }
 
-    # ── Fallback (only if PyTorch/MiniFASNet is unavailable) ──
-    base_score = (
-        0.35 * tex_score +
-        0.25 * color_score +
-        0.20 * moire_score +
-        0.20 * ear_score
-    )
-    if attack_signals >= 3:
-        base_score = min(base_score, 0.22)
-    elif attack_signals >= 2:
-        base_score = min(base_score, 0.35)
-    elif attack_signals == 1 and flat_blur_detected:
-        base_score = min(base_score, 0.42)
-
-    composite_score = round(max(0.05, min(0.98, base_score)), 3)
-    fallback_cutoffs = {"low": 0.45, "medium": 0.55, "high": 0.65}
-    is_live = composite_score >= fallback_cutoffs.get(strict_key, 0.55)
-    reason = "Genuine Live 3D Face" if is_live else "Anti-Spoofing: Photo / Screen Presentation Detected"
-
+    # ── Fail-Closed when Neural Anti-Spoofing (MiniFASNet) is unavailable ──
+    # Weak image heuristics alone can be tricked by synthetic noise or high-res photos,
+    # so when anti-spoofing is active and the neural model did not load or no full frame
+    # context was supplied, we fail closed rather than silently approving unverified frames.
     return {
-        "is_live": is_live,
-        "score": composite_score,
+        "is_live": False,
+        "score": 0.0,
         "neural_real_prob": None,
         "texture_var": tex_var,
         "ear": ear_val,
@@ -486,7 +487,7 @@ def check_face_liveness(face_crop: np.ndarray, strictness: str = "medium", full_
         "fft_ratio": spar_val,
         "moire_score": moire_score,
         "bezel_lines": bezel_lines,
-        "reason": reason
+        "reason": "Anti-spoofing neural engine unavailable (fail-closed)"
     }
 
 

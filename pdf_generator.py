@@ -10,7 +10,7 @@ Generates high-resolution, branded PDF documents with:
 """
 
 import io
-from datetime import datetime
+from datetime import datetime, timezone
 from xml.sax.saxutils import escape as xml_escape
 from reportlab.lib.pagesizes import letter
 from reportlab.lib import colors
@@ -21,10 +21,12 @@ from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.graphics.shapes import Drawing, Rect, String
 from reportlab.graphics.barcode import qr
 from config import load_settings, ATTENDANCE_THRESHOLD
+from auth import sign_transcript_payload
 
 
-def create_attendance_pdf(student: dict, subjects: list, history: list, all_sessions: list, 
-                          from_date: str = None, to_date: str = None) -> io.BytesIO:
+def create_attendance_pdf(student: dict, subjects: list, history: list, all_sessions: list,
+                          from_date: str = None, to_date: str = None,
+                          verify_base_url: str = None) -> io.BytesIO:
     """
     Generate an official PDF Attendance Report Card for a student.
     
@@ -276,23 +278,40 @@ def create_attendance_pdf(student: dict, subjects: list, history: list, all_sess
     story.append(summary_table)
     story.append(Spacer(1, 20))
 
-    # 7. Verification QR Code & Seal
-    qr_payload = f"VERIFIED:VisionTrack:{student.get('roll_no')}:AGG_{overall_pct}%:{now_str}"
+    # 7. Cryptographically Signed Verification QR Code & Seal (HMAC-SHA256)
+    issued_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    transcript_claims = {
+        "roll_no": str(student.get("roll_no", "")),
+        "name": str(student.get("name", "")),
+        "dept": str(student.get("department", "")),
+        "pct": overall_pct,
+        "att": total_inst_attended,
+        "tot": total_inst_sessions,
+        "elig": is_eligible,
+        "iat": issued_at,
+    }
+    signed_token = sign_transcript_payload(transcript_claims)
+    sig_short = signed_token.split(".")[-1][:16] if "." in signed_token else signed_token[:16]
+    if verify_base_url:
+        qr_payload = f"{verify_base_url.rstrip('/')}/api/reports/verify?token={signed_token}"
+    else:
+        qr_payload = f"/api/reports/verify?token={signed_token}"
+
     qr_code = qr.QrCodeWidget(qr_payload)
-    qr_code.barWidth = 60
-    qr_code.barHeight = 60
-    d_qr = Drawing(65, 65)
+    qr_code.barWidth = 72
+    qr_code.barHeight = 72
+    d_qr = Drawing(76, 76)
     d_qr.add(qr_code)
 
     footer_data = [
         [
             d_qr,
             Paragraph(
-                f"<b>Digital Verification Seal</b><br/>"
+                f"<b>HMAC-SHA256 Digital Verification Seal</b><br/>"
                 f"<font size='8' color='#64748B'>"
-                f"Scan this QR code to cryptographically verify this record on the VisionTrack Network.<br/>"
-                f"Document Hash: VT-{student.get('roll_no')}-{datetime.now().strftime('%Y%m%d%H%M')}<br/>"
-                f"Authorized by Academic Registrar & System Controller."
+                f"Scan this QR code to verify this transcript's cryptographic HMAC-SHA256 signature at <b>/api/reports/verify</b>.<br/>"
+                f"Signature Digest: {xml_escape(sig_short)}... &bull; Issued: {issued_at}<br/>"
+                f"Authorized by Academic Registrar &amp; System Controller."
                 f"</font>",
                 cell_style
             ),
@@ -303,7 +322,7 @@ def create_attendance_pdf(student: dict, subjects: list, history: list, all_sess
         ]
     ]
 
-    footer_table = Table(footer_data, colWidths=[75, 305, 160])
+    footer_table = Table(footer_data, colWidths=[84, 296, 160])
     footer_table.setStyle(TableStyle([
         ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
         ('TOPPADDING', (0, 0), (-1, -1), 4),

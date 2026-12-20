@@ -8,7 +8,6 @@ import cv2
 import numpy as np
 import threading
 import time
-from deepface import DeepFace
 from detect import detect_faces
 from face_db import match_face
 from liveness import check_face_liveness, track_eye_movement
@@ -25,6 +24,7 @@ def _get_arcface_model():
         try:
             with _tf_lock:
                 if _arcface_model is None:
+                    from deepface import DeepFace
                     _arcface_client = DeepFace.build_model("ArcFace")
                     _arcface_model = _arcface_client.model
                     dummy = np.zeros((1, 112, 112, 3), dtype=np.float32)
@@ -50,6 +50,7 @@ def get_embedding(face_img: np.ndarray):
         model = _get_arcface_model()
         if model is None:
             # Fallback to DeepFace represent
+            from deepface import DeepFace
             with _tf_lock:
                 res = DeepFace.represent(img_path=face_img, model_name="ArcFace", enforce_detection=False)
             if res and len(res) > 0 and "embedding" in res[0]:

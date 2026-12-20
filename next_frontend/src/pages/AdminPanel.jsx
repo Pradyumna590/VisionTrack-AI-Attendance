@@ -1013,7 +1013,7 @@ export default function AdminPanel({ stats, subjects, onRefresh, toast, authFetc
                     📸 Look straight at the camera. Align your face inside the overlay.
                   </div>
                   <div style={{ borderRadius: 12, overflow: 'hidden', background: '#000', lineHeight: 0 }}>
-                    <img src={`${import.meta.env.DEV ? 'http://' + window.location.hostname + ':8000' : ''}/enrollment_feed?t=${enrollKey}`} alt="Enrollment Camera" style={{ width: '100%', maxHeight: 260, minHeight: 260, objectFit: 'contain' }} />
+                    <img src={`${import.meta.env.DEV ? 'http://' + window.location.hostname + ':8000' : ''}/enrollment_feed?t=${enrollKey}&token=${encodeURIComponent(localStorage.getItem('vt_token') || '')}`} alt="Enrollment Camera" style={{ width: '100%', maxHeight: 260, minHeight: 260, objectFit: 'contain' }} />
                   </div>
                 </div>
               )}

@@ -4,10 +4,10 @@ Clears all students, attendance logs, sessions, timetables, subjects, notices,
 security incidents, and face embeddings, then cleanly re-seeds via init_db().
 """
 import os
+import json
 import shutil
 import sqlite3
-import pickle
-from config import BASE_DIR, DATABASE_DIR, FACES_DIR, DB_FILE, FACE_DB_PATH
+from config import BASE_DIR, DATABASE_DIR, FACES_DIR, DB_FILE, FACE_DB_JSON_PATH
 
 
 def reset_all_data():
@@ -24,7 +24,7 @@ def reset_all_data():
                 print(f"[RESET] Error deleting {item_path}: {e}")
 
     print("[RESET] Wiping face embeddings...")
-    for ext in ["embeddings.pkl", "face_db.pkl", "face_db.json"]:
+    for ext in ["embeddings.pkl", "embeddings.json", "face_db.pkl", "face_db.json"]:
         p = os.path.join(DATABASE_DIR, ext)
         if os.path.exists(p):
             try:
@@ -34,10 +34,10 @@ def reset_all_data():
 
     try:
         os.makedirs(DATABASE_DIR, exist_ok=True)
-        with open(FACE_DB_PATH, "wb") as f:
-            pickle.dump({}, f)
+        with open(FACE_DB_JSON_PATH, "w", encoding="utf-8") as f:
+            json.dump({}, f)
     except Exception as e:
-        print(f"[RESET] Error initializing empty embeddings.pkl: {e}")
+        print(f"[RESET] Error initializing empty embeddings.json: {e}")
 
     print("[RESET] Clearing SQLite database tables...")
     if os.path.exists(DB_FILE):

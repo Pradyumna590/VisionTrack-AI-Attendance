@@ -1,18 +1,18 @@
 """
-face_db.py — Unified Face Embedding Database
-Supports both local pickle (offline) and Firebase Firestore (cloud).
-Controlled by config.USE_FIREBASE.
+face_db.py — Unified Safe Face Embedding Database
+Uses pure JSON (database/embeddings.json) locally — completely immune to pickle RCE.
+Performs safe one-time migration from legacy local embeddings.pkl if present.
+Also supports optional Firebase Firestore when config.USE_FIREBASE=True.
 """
+import json
 import os
-import pickle
 import numpy as np
-from scipy.spatial.distance import cosine
-from config import FACE_DB_PATH, DATABASE_DIR, THRESHOLD, USE_FIREBASE
+from config import FACE_DB_JSON_PATH, FACE_DB_PATH, DATABASE_DIR, DEFAULT_THRESHOLD, load_settings, USE_FIREBASE
 
-# In-memory cache to avoid re-fetching from Firestore on every frame
 _cache = None
 _cache_ts = 0
-_CACHE_TTL = 30   # seconds
+_CACHE_TTL = 30
+_last_mtime = 0
 
 
 def _firestore_load():
@@ -22,14 +22,13 @@ def _firestore_load():
     result = {}
     for doc in db.collection("embeddings").stream():
         data = doc.to_dict()
-        # Convert lists/dicts → numpy arrays
         raw_embs = data.get("embeddings", [])
         data["embeddings"] = [
-            np.array(e["data"] if isinstance(e, dict) else e)
+            np.array(e["data"] if isinstance(e, dict) else e, dtype=np.float32)
             for e in raw_embs if e
         ]
         if "embedding" in data and data["embedding"]:
-            data["embedding"] = np.array(data["embedding"])
+            data["embedding"] = np.array(data["embedding"], dtype=np.float32)
         result[doc.id] = data
     return result
 
@@ -40,28 +39,115 @@ def _firestore_save(db_local):
     db = get_db()
     for roll_no, data in db_local.items():
         serialized = dict(data)
-        # Firestore doesn't allow nested arrays, wrap in dict
         if "embeddings" in serialized:
             serialized["embeddings"] = [
-                {"data": e.tolist() if hasattr(e, "tolist") else e}
+                {"data": e.tolist() if hasattr(e, "tolist") else list(e)}
                 for e in serialized["embeddings"]
             ]
         if "embedding" in serialized and serialized["embedding"] is not None:
             emb = serialized["embedding"]
-            serialized["embedding"] = emb.tolist() if hasattr(emb, "tolist") else emb
+            serialized["embedding"] = emb.tolist() if hasattr(emb, "tolist") else list(emb)
         db.collection("embeddings").document(roll_no).set(serialized)
 
 
-_last_mtime = 0
+def _serialize_db_to_json(db_local: dict) -> dict:
+    """Convert numpy embedding arrays into pure JSON-safe dicts of float lists."""
+    out = {}
+    for roll_no, data in db_local.items():
+        if not isinstance(data, dict):
+            continue
+        embs_raw = data.get("embeddings", [])
+        embs_list = []
+        for e in embs_raw:
+            if e is not None:
+                arr = np.array(e, dtype=np.float32).flatten()
+                embs_list.append([round(float(x), 6) for x in arr])
+        mean_emb = None
+        if data.get("embedding") is not None:
+            arr = np.array(data["embedding"], dtype=np.float32).flatten()
+            mean_emb = [round(float(x), 6) for x in arr]
+        elif embs_list:
+            arr = np.mean(np.array(embs_list, dtype=np.float32), axis=0)
+            mean_emb = [round(float(x), 6) for x in arr]
+        out[str(roll_no)] = {
+            "roll_no": str(data.get("roll_no", roll_no)),
+            "display_name": str(data.get("display_name", roll_no)),
+            "embeddings": embs_list,
+            "embedding": mean_emb,
+            "num_samples": len(embs_list),
+        }
+    return out
+
+
+def _deserialize_db_from_json(raw: dict) -> dict:
+    """Convert validated JSON dict into runtime numpy float32 embedding dict."""
+    result = {}
+    if not isinstance(raw, dict):
+        return result
+    for roll_no, data in raw.items():
+        if not isinstance(data, dict):
+            continue
+        embs = []
+        for e in data.get("embeddings", []):
+            if isinstance(e, list) and len(e) > 0:
+                embs.append(np.array(e, dtype=np.float32))
+        mean_e = None
+        if isinstance(data.get("embedding"), list) and len(data["embedding"]) > 0:
+            mean_e = np.array(data["embedding"], dtype=np.float32)
+        result[str(roll_no)] = {
+            "roll_no": str(data.get("roll_no", roll_no)),
+            "display_name": str(data.get("display_name", roll_no)),
+            "embeddings": embs,
+            "embedding": mean_e,
+            "num_samples": len(embs),
+        }
+    return result
+
+
+def validate_embeddings_json(raw: object) -> bool:
+    """Strictly validate structure of an embeddings.json payload (e.g. during backup restore)."""
+    if not isinstance(raw, dict):
+        return False
+    for k, v in raw.items():
+        if not isinstance(k, str) or not isinstance(v, dict):
+            return False
+        embs = v.get("embeddings", [])
+        if not isinstance(embs, list):
+            return False
+        for vec in embs:
+            if not isinstance(vec, list) or not all(isinstance(x, (int, float)) for x in vec):
+                return False
+    return True
+
+
+def _migrate_legacy_pkl_once():
+    """
+    One-time local migration from legacy database/embeddings.pkl -> database/embeddings.json.
+    Only runs locally when embeddings.json does not yet exist. Backup restore NEVER loads .pkl.
+    """
+    if os.path.exists(FACE_DB_JSON_PATH) or not os.path.exists(FACE_DB_PATH):
+        return
+    try:
+        import pickle
+        with open(FACE_DB_PATH, "rb") as f:
+            legacy = pickle.load(f)
+        if isinstance(legacy, dict):
+            os.makedirs(DATABASE_DIR, exist_ok=True)
+            with open(FACE_DB_JSON_PATH, "w", encoding="utf-8") as out_f:
+                json.dump(_serialize_db_to_json(legacy), out_f)
+            print(f"[face_db] Migrated {len(legacy)} enrolled face record(s) from embeddings.pkl -> safe embeddings.json")
+    except Exception as e:
+        print(f"[face_db] Legacy migration skipped: {e}")
+
 
 def load_face_db(force_refresh=False):
     global _cache, _cache_ts, _last_mtime
     import time
 
-    if os.path.exists(FACE_DB_PATH):
-        mtime = os.path.getmtime(FACE_DB_PATH)
-    else:
-        mtime = 0
+    if not USE_FIREBASE:
+        _migrate_legacy_pkl_once()
+
+    mtime = os.path.getmtime(FACE_DB_JSON_PATH) if os.path.exists(FACE_DB_JSON_PATH) else 0
 
     if not force_refresh and _cache is not None and mtime == _last_mtime:
         return _cache
@@ -69,27 +155,31 @@ def load_face_db(force_refresh=False):
     _last_mtime = mtime
     if USE_FIREBASE:
         try:
-            _cache    = _firestore_load()
+            _cache = _firestore_load()
             _cache_ts = time.time()
             return _cache
         except Exception as e:
-            print(f"[face_db] Firestore load failed: {e}. Falling back to local.")
-            # Fall through to local
+            print(f"[face_db] Firestore load failed: {e}. Falling back to local JSON.")
 
-    # Local pickle fallback
-    if os.path.exists(FACE_DB_PATH):
-        with open(FACE_DB_PATH, "rb") as f:
-            _cache = pickle.load(f)
+    if os.path.exists(FACE_DB_JSON_PATH):
+        try:
+            with open(FACE_DB_JSON_PATH, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            _cache = _deserialize_db_from_json(raw)
             _cache_ts = time.time()
             return _cache
+        except Exception as e:
+            print(f"[face_db] JSON load error: {e}")
+
     _cache = {}
     return _cache
 
 
 def save_face_db(db_local):
-    global _cache, _cache_ts
-    _cache    = db_local
-    _cache_ts = __import__("time").time()
+    global _cache, _cache_ts, _last_mtime
+    import time
+    _cache = db_local
+    _cache_ts = time.time()
     clear_matrix_cache()
 
     if USE_FIREBASE:
@@ -99,10 +189,12 @@ def save_face_db(db_local):
         except Exception as e:
             print(f"[face_db] Firestore save failed: {e}. Saving locally.")
 
-    # Local pickle fallback
     os.makedirs(DATABASE_DIR, exist_ok=True)
-    with open(FACE_DB_PATH, "wb") as f:
-        pickle.dump(db_local, f)
+    tmp_path = FACE_DB_JSON_PATH + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(_serialize_db_to_json(db_local), f)
+    os.replace(tmp_path, FACE_DB_JSON_PATH)
+    _last_mtime = os.path.getmtime(FACE_DB_JSON_PATH)
 
 
 def delete_face_entry(roll_no):
@@ -127,14 +219,15 @@ def delete_face_entry(roll_no):
 _matrix_cache = None
 _matrix_keys_hash = None
 
+
 def clear_matrix_cache():
     global _matrix_cache, _matrix_keys_hash
     _matrix_cache = None
     _matrix_keys_hash = None
 
+
 def _get_db_matrix(db):
     global _matrix_cache, _matrix_keys_hash
-    # Hash student roll numbers + total embedding count so new enrollments instantly invalidate matrix
     db_signature = tuple(
         (k, len(v.get("embeddings", [])) if isinstance(v, dict) and "embeddings" in v else 1)
         for k, v in sorted(db.items())
@@ -142,7 +235,7 @@ def _get_db_matrix(db):
     current_hash = hash(db_signature)
     if _matrix_cache is not None and _matrix_keys_hash == current_hash:
         return _matrix_cache
-    
+
     vectors = []
     meta = []
     for roll_no, data in db.items():
@@ -156,12 +249,12 @@ def _get_db_matrix(db):
                 if norm > 0:
                     vectors.append(v / norm)
                     meta.append((data.get("display_name", "Student"), roll_no))
-    
+
     if len(vectors) == 0:
         _matrix_cache = (None, [])
         _matrix_keys_hash = current_hash
         return _matrix_cache
-    
+
     _matrix_cache = (np.array(vectors, dtype=np.float32), meta)
     _matrix_keys_hash = current_hash
     return _matrix_cache
@@ -169,11 +262,10 @@ def _get_db_matrix(db):
 
 def match_face(query_embedding, db, threshold=None, return_diagnostics=False):
     """
-    Match against all stored embeddings using ultra-fast BLAS matrix dot-product.
-    Computes all student distances simultaneously in < 0.05ms.
+    Match against all stored embeddings using vectorized BLAS matrix dot-product.
     """
     if threshold is None:
-        threshold = THRESHOLD
+        threshold = float(load_settings().get("threshold", DEFAULT_THRESHOLD))
 
     if query_embedding is None or not db:
         if return_diagnostics:
@@ -218,12 +310,12 @@ def match_face(query_embedding, db, threshold=None, return_diagnostics=False):
 
         sims = np.dot(matrix, q_vec)
         sorted_idxs = np.argsort(sims)[::-1]
-        
+
         best_idx = int(sorted_idxs[0])
         best_sim = float(sims[best_idx])
         best_distance = float(1.0 - best_sim)
         best_name, best_roll = meta[best_idx]
-        
+
         second_name, second_roll = None, None
         second_distance = 1.0
         for idx in sorted_idxs[1:]:
@@ -256,12 +348,12 @@ def match_face(query_embedding, db, threshold=None, return_diagnostics=False):
         return {
             "name": "Unknown",
             "roll_no": None,
-            "distance": 1.0 if 'best_distance' not in locals() else best_distance,
+            "distance": 1.0 if "best_distance" not in locals() else best_distance,
             "second_name": None,
             "second_roll": None,
             "second_distance": 1.0
         }
-    return "Unknown", None, 1.0 if 'best_distance' not in locals() else best_distance
+    return "Unknown", None, 1.0 if "best_distance" not in locals() else best_distance
 
 
 def list_enrolled():

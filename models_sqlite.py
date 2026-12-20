@@ -76,7 +76,8 @@ def init_db():
             name          TEXT NOT NULL,
             reference_id  TEXT DEFAULT '',
             subjects      TEXT DEFAULT '[]',
-            classes       TEXT DEFAULT '[]'
+            classes       TEXT DEFAULT '[]',
+            token_version INTEGER DEFAULT 1
         );
 
         CREATE TABLE IF NOT EXISTS sections (
@@ -202,6 +203,10 @@ def init_db():
         pass
     try:
         conn.execute("ALTER TABLE attendance ADD COLUMN status TEXT DEFAULT 'Present'")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        conn.execute("ALTER TABLE users ADD COLUMN token_version INTEGER DEFAULT 1")
     except sqlite3.OperationalError:
         pass
 
@@ -933,24 +938,29 @@ def mark_attendance(roll_no, session_id, confidence=None, date_override=None, fo
             except Exception:
                 att_status = "Present"
 
-        # Look up mapped subjects for student's section/cohort
+        # Look up mapped subjects for student's section/cohort (enforced when section has mapped subjects)
         section_row = conn.execute(
             "SELECT id, subjects FROM sections WHERE department = ? AND year = ? AND academic_year = ?",
             (dept, year, ay)
         ).fetchone()
 
-        is_allowed = force  # Skip subject mapping check when admin/teacher forces manual attendance
-        if not is_allowed and section_row:
-            try:
-                mapped_subjects = json.loads(section_row["subjects"])
-                if sub_code in mapped_subjects:
-                    is_allowed = True
-            except Exception:
-                pass
-
+        is_allowed = force  # Skip subject mapping check only when admin/teacher forces manual attendance
         if not is_allowed:
-            # Already verified strict class cohort match above
-            is_allowed = True
+            if section_row:
+                try:
+                    mapped_subjects = json.loads(section_row["subjects"] or "[]")
+                except Exception:
+                    mapped_subjects = []
+                # Enforce subject mapping whenever subjects are configured for this section
+                if mapped_subjects:
+                    if sub_code in mapped_subjects or str(sub_id) in [str(x) for x in mapped_subjects]:
+                        is_allowed = True
+                else:
+                    # Section exists with no subject restriction list configured yet
+                    is_allowed = True
+            else:
+                # No explicit section row configured for this cohort yet (already passed strict class match above)
+                is_allowed = True
 
         if not is_allowed:
             return "unmapped_subject"
@@ -1308,6 +1318,19 @@ def delete_user(username):
     conn.commit()
     conn.close()
     return True
+
+
+def bump_user_token_version(username) -> int:
+    """Increment token_version so all previously issued JWTs for this user immediately become invalid."""
+    conn = get_conn()
+    conn.execute(
+        "UPDATE users SET token_version = COALESCE(token_version, 1) + 1 WHERE username = ?",
+        (username,)
+    )
+    conn.commit()
+    row = conn.execute("SELECT token_version FROM users WHERE username = ?", (username,)).fetchone()
+    conn.close()
+    return int(row["token_version"]) if row else 1
 
 def list_teachers():
     conn = get_conn()

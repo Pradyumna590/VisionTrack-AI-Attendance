@@ -2,6 +2,10 @@
 fastapi_app.py — VisionTrack FastAPI Backend (Full Featured)
 """
 import os
+import re
+import html
+import json
+import secrets
 import cv2
 import time
 import threading
@@ -17,18 +21,21 @@ from datetime import date, timedelta, datetime
 from typing import Optional, List, Dict, Any
 
 from fastapi import FastAPI, Request, Response, Query, Depends, HTTPException, status, UploadFile, File
-from fastapi.responses import StreamingResponse, FileResponse
+from fastapi.responses import StreamingResponse, FileResponse, HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 import jwt
-from auth import verify_password, create_access_token, SECRET_KEY, ALGORITHM, get_password_hash
+from auth import (
+    verify_password, create_access_token, SECRET_KEY, ALGORITHM,
+    get_password_hash, validate_password_strength, verify_transcript_token,
+)
 import pandas as pd
 from pdf_generator import create_attendance_pdf
 from config import (
-    BASE_DIR, COOLDOWN_SEC, ATTENDANCE_THRESHOLD, load_settings, save_settings,
-    DATABASE_DIR, FACES_DIR, DB_FILE, FACE_DB_PATH, SETTINGS_FILE, create_auto_backup
+    BASE_DIR, COOLDOWN_SEC, ATTENDANCE_THRESHOLD, DEFAULT_THRESHOLD, load_settings, save_settings,
+    DATABASE_DIR, FACES_DIR, DB_FILE, FACE_DB_JSON_PATH, SETTINGS_FILE, create_auto_backup
 )
 from recognize import FrameSkipRecognizer, draw_recognition_results, recognize_single_frame, warmup_arcface
 from models import (
@@ -40,7 +47,6 @@ from models import (
     get_daily_trend, export_to_excel, export_to_csv,
 )
 from enroll import enroll_student
-from config import COOLDOWN_SEC, ATTENDANCE_THRESHOLD
 
 # ── #15 Fix: Initialise DB and warn about defaults on startup ──────────────────
 @asynccontextmanager
@@ -124,14 +130,16 @@ class FrameQueue:
     def close(self):
         self.done = True
 
-from face_db import load_face_db, delete_face_entry
+from face_db import load_face_db, delete_face_entry, validate_embeddings_json
 
 # ── Pydantic Models ────────────────────────────────────────────
 class ClientFrameModel(BaseModel):
     image: str
     session_id: Optional[Any] = None
+    # Note: threshold and anti_spoofing fields are intentionally ignored by the server;
+    # recognition and anti-spoofing policies are enforced solely from server-side system_settings.json.
     threshold: Optional[float] = None
-    anti_spoofing: Optional[bool] = True
+    anti_spoofing: Optional[bool] = None
 
 class SettingsUpdateModel(BaseModel):
     threshold: Optional[float] = None
@@ -254,16 +262,87 @@ class NoticeCreateModel(BaseModel):
     expires_at: Optional[str] = ""
 
 security = HTTPBearer()
+_optional_security = HTTPBearer(auto_error=False)
 
-def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
-    token = credentials.credentials
+# ── Sliding-Window Login Rate Limiter ──────────────────────────
+_login_rate_lock = threading.Lock()
+_login_failures: Dict[str, List[float]] = {}
+LOGIN_MAX_ATTEMPTS_PER_ACCOUNT = 5
+LOGIN_MAX_ATTEMPTS_PER_IP = 15
+LOGIN_WINDOW_SECONDS = 300
+
+
+def reset_login_rate_limiter():
+    """Clear rate-limiter buckets (used by automated tests)."""
+    with _login_rate_lock:
+        _login_failures.clear()
+
+
+def _check_login_rate_limit(client_ip: str, username_key: str):
+    now = time.time()
+    acct_key = f"acct:{client_ip}:{username_key}"
+    ip_key = f"ip:{client_ip}"
+    with _login_rate_lock:
+        acct_hits = [t for t in _login_failures.get(acct_key, []) if now - t < LOGIN_WINDOW_SECONDS]
+        ip_hits = [t for t in _login_failures.get(ip_key, []) if now - t < LOGIN_WINDOW_SECONDS]
+        _login_failures[acct_key] = acct_hits
+        _login_failures[ip_key] = ip_hits
+        if len(acct_hits) >= LOGIN_MAX_ATTEMPTS_PER_ACCOUNT or len(ip_hits) >= LOGIN_MAX_ATTEMPTS_PER_IP:
+            oldest = acct_hits[0] if len(acct_hits) >= LOGIN_MAX_ATTEMPTS_PER_ACCOUNT else ip_hits[0]
+            retry_after = max(1, int(LOGIN_WINDOW_SECONDS - (now - oldest)))
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Too many failed login attempts. Try again in {retry_after} seconds.",
+                headers={"Retry-After": str(retry_after)},
+            )
+
+
+def _record_login_failure(client_ip: str, username_key: str):
+    now = time.time()
+    with _login_rate_lock:
+        for k in (f"acct:{client_ip}:{username_key}", f"ip:{client_ip}"):
+            hits = [t for t in _login_failures.get(k, []) if now - t < LOGIN_WINDOW_SECONDS]
+            hits.append(now)
+            _login_failures[k] = hits
+
+
+def _clear_login_failures(client_ip: str, username_key: str):
+    with _login_rate_lock:
+        _login_failures.pop(f"acct:{client_ip}:{username_key}", None)
+
+
+def _decode_and_verify_user(token: str) -> dict:
+    """Decode JWT and confirm user still exists with matching token_version (revokes tokens on password change)."""
+    if not token:
+        raise HTTPException(status_code=401, detail="Authentication required")
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         if "sub" not in payload or "role" not in payload:
             raise HTTPException(status_code=401, detail="Invalid token")
-        return payload
     except jwt.PyJWTError:
-        raise HTTPException(status_code=401, detail="Invalid token")
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+
+    from models import get_user
+    user_doc = get_user(payload["sub"])
+    if not user_doc:
+        raise HTTPException(status_code=401, detail="User account no longer exists")
+    expected_tv = int(user_doc.get("token_version") or 1)
+    token_tv = int(payload.get("tv") or 1)
+    if token_tv != expected_tv:
+        raise HTTPException(status_code=401, detail="Token has been revoked. Please sign in again.")
+    return payload
+
+
+def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
+    return _decode_and_verify_user(credentials.credentials)
+
+
+def get_user_from_header_or_query(
+    token: Optional[str] = Query(None),
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_optional_security),
+) -> dict:
+    raw = credentials.credentials if credentials else token
+    return _decode_and_verify_user(raw)
 
 # ── Thread-safe State ──────────────────────────────────────────
 _lock = threading.Lock()
@@ -318,34 +397,115 @@ def _record_incident_throttled(session_id, incident_type, roll_no="", student_na
     except Exception as e:
         print(f"[IncidentLog] Notice: {e}")
 
-# ── #16 Fix: Shared teacher-filter utility ─────────────────────────────────────
+# ── #16 Fix: Shared teacher-filter & strict RBAC utilities ─────────────────────
+def _norm_class_dept(d: str) -> str:
+    clean = str(d or "").strip().upper().replace("/", "").replace("&", "").replace("-", "").replace(" ", "")
+    if clean in ("AIML", "AI"):
+        return "AIML"
+    if clean in ("MECH", "ME"):
+        return "MECH"
+    return clean
+
+
+def _norm_class_ay(ay: str) -> str:
+    s = str(ay or "").strip()
+    m = re.match(r"^(\d{4})-(\d{2})$", s)
+    return f"{m.group(1)}-20{m.group(2)}" if m else s
+
+
+def _class_matches_list(department: str, year: str, academic_year: str, mapped_classes: list) -> bool:
+    if not mapped_classes:
+        return False
+    d_norm = _norm_class_dept(department)
+    y_norm = str(year or "").strip().lower()
+    ay_norm = _norm_class_ay(academic_year)
+    for c in mapped_classes:
+        c_dept = _norm_class_dept(c.get("dept") or c.get("department") or "")
+        c_year = str(c.get("year") or "").strip().lower()
+        c_ay = _norm_class_ay(c.get("academic_year") or "")
+        if d_norm == c_dept and y_norm == c_year:
+            if not c_ay or not ay_norm or ay_norm == c_ay:
+                return True
+    return False
+
+
+def _teacher_can_access_class(teacher_sub: str, department: str, year: str, academic_year: str = "") -> bool:
+    from models import get_user
+    td = get_user(teacher_sub)
+    if not td:
+        return False
+    return _class_matches_list(department, year, academic_year, td.get("classes", []))
+
+
+def _teacher_can_access_student(teacher_sub: str, student_doc: dict) -> bool:
+    if not student_doc:
+        return False
+    return _teacher_can_access_class(
+        teacher_sub,
+        student_doc.get("department", ""),
+        student_doc.get("year", ""),
+        student_doc.get("academic_year", ""),
+    )
+
+
+def _teacher_owns_session(teacher_sub: str, session_doc: dict) -> bool:
+    if not session_doc:
+        return False
+    from models import get_user, get_all_subjects
+    td = get_user(teacher_sub)
+    if not td:
+        return False
+    mapped_subjects = [str(x).strip().lower() for x in td.get("subjects", [])]
+    mapped_classes = td.get("classes", [])
+    if not mapped_subjects and not mapped_classes:
+        return False
+
+    # Resolve subject id/code equivalents
+    sess_sub = str(session_doc.get("subject_id") or "").strip().lower()
+    sess_code = str(session_doc.get("subject_code") or session_doc.get("code") or "").strip().lower()
+    if not sess_code and sess_sub:
+        for s in get_all_subjects():
+            if str(s.get("id")).strip().lower() == sess_sub:
+                sess_code = str(s.get("code") or "").strip().lower()
+                break
+
+    sub_match = bool(mapped_subjects) and (sess_sub in mapped_subjects or (sess_code and sess_code in mapped_subjects))
+    class_match = _class_matches_list(
+        session_doc.get("department", ""),
+        session_doc.get("year", ""),
+        session_doc.get("academic_year", ""),
+        mapped_classes,
+    )
+    faculty_name = (td.get("name") or "").strip().lower()
+    sess_faculty = (session_doc.get("faculty") or "").strip().lower()
+    exact_faculty = bool(faculty_name) and (faculty_name == sess_faculty or str(teacher_sub).strip().lower() == sess_faculty)
+
+    # Require explicit class ownership OR (exact faculty + mapped subject/class)
+    if mapped_classes:
+        return class_match and (sub_match or exact_faculty)
+    return exact_faculty and sub_match
+
+
 def _filter_by_teacher(items, mapped_subjects, mapped_classes, include_subjects=True):
     """
-    Filter a list of student/attendance records by a teacher's assigned
-    classes and subjects. Returns empty list when both are empty for a teacher.
+    Filter a list of student/attendance records strictly by a teacher's assigned
+    classes (and subjects when include_subjects=True).
+    A teacher with no mapped classes always gets an empty list for student/class records.
     """
-    if not mapped_subjects and not mapped_classes:
+    if not mapped_classes:
         return []
 
     mapped_subs_str = [str(x).strip().lower() for x in mapped_subjects] if mapped_subjects else []
 
     filtered = []
     for item in items:
-        # ─ class-level filter ──────────────────────────────────
-        student_ok = True
-        if mapped_classes:
-            student_ok = False
-            for c in mapped_classes:
-                dept_match = (item.get("department") or "").strip().lower() == (c.get("dept") or "").strip().lower()
-                year_match = (item.get("year") or "").strip().lower() == (c.get("year") or "").strip().lower()
-                ay_match = True
-                if c.get("academic_year") and item.get("academic_year"):
-                    ay_match = item.get("academic_year").strip().lower() == c.get("academic_year").strip().lower()
-                if dept_match and year_match and ay_match:
-                    student_ok = True
-                    break
+        student_ok = _class_matches_list(
+            item.get("department", ""),
+            item.get("year", ""),
+            item.get("academic_year", ""),
+            mapped_classes,
+        )
 
-        # ─ subject-level filter ───────────────────────────────
         subject_ok = True
         if include_subjects and mapped_subs_str:
             sid = str(item.get("subject_id") or "").strip().lower()
@@ -532,66 +692,98 @@ def get_public_tunnel_url():
     }
 
 @app.post("/api/auth/login")
-def login(req: LoginRequest):
+def login(req: LoginRequest, request: Request):
     from models import get_user
+    client_ip = (request.client.host if request.client else None) or "unknown"
     username_clean = req.username.strip()
+    username_key = username_clean.lower()
+
+    _check_login_rate_limit(client_ip, username_key)
+
     user_doc = get_user(username_clean)
     if not user_doc:
         user_doc = get_user(username_clean.lower())
         if not user_doc:
             user_doc = get_user(username_clean.upper())
-            
+
     if not user_doc:
+        _record_login_failure(client_ip, username_key)
         raise HTTPException(status_code=401, detail="Invalid username or password")
 
     entered_pwd = req.password.strip()
-    pwd_hash = user_doc.get('password_hash', '')
-    
-    # Check valid password hash
-    is_valid = verify_password(entered_pwd, pwd_hash)
-    
-    # Fallback to default username/roll_no or password123
-    if not is_valid:
-        u_name = str(user_doc.get("username", "")).strip()
-        if entered_pwd == u_name or entered_pwd.lower() == u_name.lower() or (user_doc.get("role") == "teacher" and entered_pwd == "password123"):
-            is_valid = True
-            
-    if not is_valid:
+    pwd_hash = user_doc.get("password_hash", "")
+
+    # Strictly verify password against stored hash (no username or hardcoded fallbacks)
+    if not verify_password(entered_pwd, pwd_hash):
+        _record_login_failure(client_ip, username_key)
         raise HTTPException(status_code=401, detail="Invalid username or password")
-        
+
+    _clear_login_failures(client_ip, username_key)
+
+    token_version = int(user_doc.get("token_version") or 1)
     token_data = {
         "sub": user_doc["username"],
         "role": user_doc["role"],
         "name": user_doc.get("name", ""),
-        "reference_id": user_doc.get("reference_id", "")
+        "reference_id": user_doc.get("reference_id", ""),
+        "tv": token_version,
     }
     access_token = create_access_token(data=token_data)
-    return {"status": "ok", "access_token": access_token, "user": token_data}
+    public_user = {k: v for k, v in token_data.items() if k != "tv"}
+    return {"status": "ok", "access_token": access_token, "user": public_user}
 
 @app.post("/api/auth/change-password")
 def change_password(data: ChangePasswordModel, user: dict = Depends(get_current_user)):
     username = user.get("sub")
     from models import get_user, update_user
+    from models_sqlite import bump_user_token_version
     u = get_user(username)
     if not u:
         raise HTTPException(status_code=404, detail="User not found")
     if not verify_password(data.old_password, u.get("password_hash", "")):
         raise HTTPException(status_code=400, detail="Current password is incorrect")
-    if not data.new_password or len(data.new_password.strip()) < 4:
-        raise HTTPException(status_code=400, detail="New password must be at least 4 characters")
-    
+
+    ok_strength, strength_err = validate_password_strength(data.new_password)
+    if not ok_strength:
+        raise HTTPException(status_code=400, detail=strength_err)
+
     new_hash = get_password_hash(data.new_password.strip())
     update_user(username, {"password_hash": new_hash})
-    return {"status": "ok", "message": "Password updated successfully!"}
+    new_tv = bump_user_token_version(username)
+
+    # Rotate token so current session stays authenticated while all prior tokens are revoked
+    new_token_data = {
+        "sub": u["username"],
+        "role": u["role"],
+        "name": u.get("name", ""),
+        "reference_id": u.get("reference_id", ""),
+        "tv": new_tv,
+    }
+    fresh_token = create_access_token(data=new_token_data)
+    return {
+        "status": "ok",
+        "message": "Password updated successfully! All previous sessions have been signed out.",
+        "access_token": fresh_token,
+    }
 
 @app.get("/video_feed")
-def video_feed():
+def video_feed(user: dict = Depends(get_user_from_header_or_query)):
+    if user.get("role") not in ["admin", "teacher"]:
+        raise HTTPException(status_code=403, detail="Unauthorized")
+    sid = _get("active_session_id")
+    if user.get("role") == "teacher" and sid:
+        all_s = get_all_sessions()
+        active_sess = next((s for s in all_s if str(s.get("id")) == str(sid)), None)
+        if active_sess and not _teacher_owns_session(user.get("sub"), active_sess):
+            raise HTTPException(status_code=403, detail="You do not own the active attendance session")
     return StreamingResponse(generate_frames(),
                              media_type="multipart/x-mixed-replace; boundary=frame")
 
 @app.get("/enrollment_feed")
-def enrollment_feed():
-    """Streams enrollment frames; waits up to 8s for enrollment to begin."""
+def enrollment_feed(user: dict = Depends(get_user_from_header_or_query)):
+    """Streams enrollment frames; admin only; waits up to 8s for enrollment to begin."""
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Only administrators can view the enrollment feed")
     def gen():
         # Wait for the enrollment thread to open the camera and set fq
         fq = None
@@ -613,6 +805,37 @@ def enrollment_feed():
                 if fq.done:
                     break
     return StreamingResponse(gen(), media_type="multipart/x-mixed-replace; boundary=frame")
+
+
+@app.get("/api/faces/{roll_no}/{filename}")
+def get_student_face_image(
+    roll_no: str,
+    filename: str,
+    user: dict = Depends(get_user_from_header_or_query),
+):
+    """Serve enrolled student face thumbnails strictly to authorized users."""
+    if not re.match(r"^[A-Za-z0-9._-]+$", roll_no) or not re.match(r"^[A-Za-z0-9._-]+\.(jpg|jpeg|png)$", filename, re.IGNORECASE):
+        raise HTTPException(status_code=400, detail="Invalid face image path")
+
+    role = user.get("role")
+    if role == "student":
+        if str(user.get("reference_id") or "").strip().lower() != roll_no.strip().lower():
+            raise HTTPException(status_code=403, detail="Access denied")
+    elif role == "teacher":
+        from models import get_student
+        st = get_student(roll_no)
+        if not st or not _teacher_can_access_student(user.get("sub"), st):
+            raise HTTPException(status_code=403, detail="Access denied")
+    elif role != "admin":
+        raise HTTPException(status_code=403, detail="Access denied")
+
+    faces_root = os.path.realpath(FACES_DIR)
+    target_path = os.path.realpath(os.path.join(faces_root, roll_no, filename))
+    if not target_path.startswith(faces_root + os.sep) or not os.path.isfile(target_path):
+        raise HTTPException(status_code=404, detail="Face image not found")
+
+    media = "image/png" if filename.lower().endswith(".png") else "image/jpeg"
+    return FileResponse(target_path, media_type=media)
 
 @app.get("/api/stats")
 def get_stats(session_id: str = None, user: dict = Depends(get_current_user)):
@@ -765,14 +988,25 @@ def get_student_endpoint(roll_no: str, user: dict = Depends(get_current_user)):
     st = get_student(roll_no)
     if not st:
         raise HTTPException(status_code=404, detail="Student not found")
+    if user.get("role") == "teacher" and not _teacher_can_access_student(user.get("sub"), st):
+        raise HTTPException(status_code=403, detail="Access denied: student is not in your assigned classes")
     return st
 
-# #5 Fix: Added auth guards (admin/teacher only) to student edit & delete
+# #5 Fix: Strict role & class-scoped guards on student edit & delete
 @app.put("/api/students/{roll_no}")
 def edit_student(roll_no: str, data: UpdateStudentModel, user: dict = Depends(get_current_user)):
     if user.get("role") not in ["admin", "teacher"]:
         raise HTTPException(status_code=403, detail="Unauthorized")
+    from models import get_student
+    existing = get_student(roll_no)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Student not found")
     dept = data.department.strip() if data.department and data.department.strip() else data.dept.strip()
+    if user.get("role") == "teacher":
+        if not _teacher_can_access_student(user.get("sub"), existing):
+            raise HTTPException(status_code=403, detail="Access denied: student is not in your assigned classes")
+        if dept and data.year and not _teacher_can_access_class(user.get("sub"), dept, data.year, data.academic_year):
+            raise HTTPException(status_code=403, detail="Cannot reassign student outside your assigned classes")
     course = data.course.strip() if data.course else ""
     update_student(roll_no, data.name, data.email,
                    department=dept, year=data.year, academic_year=data.academic_year, course=course)
@@ -780,8 +1014,8 @@ def edit_student(roll_no: str, data: UpdateStudentModel, user: dict = Depends(ge
 
 @app.delete("/api/students/{roll_no}")
 def delete_student_endpoint(roll_no: str, user: dict = Depends(get_current_user)):
-    if user.get("role") not in ["admin", "teacher"]:
-        raise HTTPException(status_code=403, detail="Unauthorized")
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Only administrators can delete students")
     delete_student_record(roll_no)
     delete_face_entry(roll_no)
     try:
@@ -793,11 +1027,16 @@ def delete_student_endpoint(roll_no: str, user: dict = Depends(get_current_user)
         _state["db"] = load_face_db()
     return {"status": "ok"}
 
-# #6 Fix: Added auth guard to student history — students see only their own
+# #6 Fix: Added auth & teacher-class guard to student history
 @app.get("/api/students/{roll_no}/history")
 def student_history(roll_no: str, user: dict = Depends(get_current_user)):
     if user.get("role") == "student" and user.get("reference_id") != roll_no:
         raise HTTPException(status_code=403, detail="Access denied")
+    if user.get("role") == "teacher":
+        from models import get_student
+        st = get_student(roll_no)
+        if not st or not _teacher_can_access_student(user.get("sub"), st):
+            raise HTTPException(status_code=403, detail="Access denied: student is not in your assigned classes")
     return get_student_history(roll_no)
 
 @app.get("/api/subjects")
@@ -859,47 +1098,32 @@ def list_sessions(user: dict = Depends(get_current_user)):
             return []
         return [s for s in sessions if student_matches_session(st, s)[0]]
     if user.get("role") == "teacher":
-        from models import get_user
-        d = get_user(user.get("sub"))
-        mapped_subjects = [str(x).strip().lower() for x in (d.get("subjects", []) if d else [])]
-        mapped_classes  = d.get("classes", []) if d else []
-        faculty_name = (d.get("name", "") if d else "").strip().lower()
-        filtered_sessions = []
-        for s in sessions:
-            sess_faculty = (s.get("faculty") or "").strip().lower()
-            if faculty_name and (faculty_name in sess_faculty or sess_faculty in faculty_name):
-                filtered_sessions.append(s)
-                continue
-            if str(s.get("subject_id", "")).strip().lower() in mapped_subjects:
-                filtered_sessions.append(s)
-                continue
-            for c in mapped_classes:
-                if (s.get("department") or "").strip().lower() == (c.get("dept") or "").strip().lower() and \
-                   (s.get("year") or "").strip().lower() == (c.get("year") or "").strip().lower():
-                    if not c.get("academic_year") or (s.get("academic_year") or "").strip().lower() == c.get("academic_year").strip().lower():
-                        filtered_sessions.append(s)
-                        break
-        return filtered_sessions
+        return [s for s in sessions if _teacher_owns_session(user.get("sub"), s)]
     return sessions
 
 @app.post("/api/session/start")
 def start_session(sess: SessionModel, user: dict = Depends(get_current_user)):
     if user.get("role") not in ["admin", "teacher"]:
         raise HTTPException(status_code=403, detail="Unauthorized")
-    
+
     if user.get("role") == "teacher":
-        from models import get_user
+        from models import get_user, get_all_subjects
         d = get_user(user.get("sub"))
         mapped_subjects = [str(x).strip().lower() for x in (d.get("subjects", []) if d else [])]
-        
-        # Check if the requested subject_id matches the teacher's mapped subjects
-        from models import get_all_subjects
+        mapped_classes = d.get("classes", []) if d else []
+
         subjects = get_all_subjects()
-        selected_sub = next((s for s in subjects if str(s["id"]).strip().lower() == str(sess.subject_id).strip().lower() or s["code"].strip().lower() == str(sess.subject_id).strip().lower()), None)
+        selected_sub = next(
+            (s for s in subjects if str(s["id"]).strip().lower() == str(sess.subject_id).strip().lower()
+             or s["code"].strip().lower() == str(sess.subject_id).strip().lower()),
+            None,
+        )
         if not selected_sub:
             raise HTTPException(status_code=404, detail="Subject not found")
         if (selected_sub["code"].strip().lower() not in mapped_subjects) and (str(selected_sub["id"]).strip().lower() not in mapped_subjects):
             raise HTTPException(status_code=403, detail="You are not mapped to this subject")
+        if not mapped_classes or not _class_matches_list(sess.department, sess.year, sess.academic_year, mapped_classes):
+            raise HTTPException(status_code=403, detail="You are not assigned to this class section")
 
     with _lock:
         _state["db"] = load_face_db()
@@ -913,7 +1137,7 @@ def start_session(sess: SessionModel, user: dict = Depends(get_current_user)):
             _state["cam"] = None
     sid = create_session(
         subject_id=sess.subject_id,
-        faculty=sess.faculty,
+        faculty=sess.faculty or user.get("name") or user.get("sub", ""),
         department=sess.department,
         year=sess.year,
         academic_year=sess.academic_year,
@@ -928,6 +1152,12 @@ def start_session(sess: SessionModel, user: dict = Depends(get_current_user)):
 def stop_session(user: dict = Depends(get_current_user)):
     if user.get("role") not in ["admin", "teacher"]:
         raise HTTPException(status_code=403, detail="Unauthorized")
+    sid = _get("active_session_id")
+    if user.get("role") == "teacher" and sid is not None:
+        all_s = get_all_sessions()
+        active_sess = next((s for s in all_s if str(s.get("id")) == str(sid)), None)
+        if not active_sess or not _teacher_owns_session(user.get("sub"), active_sess):
+            raise HTTPException(status_code=403, detail="You cannot stop another faculty member's session")
     _set("active_session_id", None)
     time.sleep(0.2)
     with _lock:
@@ -944,36 +1174,14 @@ def session_status(user: dict = Depends(get_current_user)):
     sid = _get("active_session_id")
     if not sid:
         return {"active": False, "session_id": None}
-    
+
     from models import get_all_sessions
     all_s = get_all_sessions()
     active_sess = next((s for s in all_s if str(s.get("id")) == str(sid)), None)
 
-    # If teacher is querying status: only report active if it's this teacher's session or mapped class
-    if user.get("role") == "teacher":
-        from models import get_user
-        if active_sess:
-            td = get_user(user.get("sub"))
-            if td:
-                mapped_subjects = [str(x).strip().lower() for x in td.get("subjects", [])]
-                mapped_classes  = td.get("classes", [])
-                faculty_name = (td.get("name") or "").strip().lower()
-                sess_faculty = (active_sess.get("faculty") or "").strip().lower()
-                
-                is_mine = False
-                if faculty_name and (faculty_name in sess_faculty or sess_faculty in faculty_name):
-                    is_mine = True
-                elif str(active_sess.get("subject_id", "")).strip().lower() in mapped_subjects:
-                    is_mine = True
-                else:
-                    for c in mapped_classes:
-                        if (active_sess.get("department") or "").strip().lower() == (c.get("dept") or "").strip().lower() and \
-                           (active_sess.get("year") or "").strip().lower() == (c.get("year") or "").strip().lower():
-                            if not c.get("academic_year") or (active_sess.get("academic_year") or "").strip().lower() == c.get("academic_year").strip().lower():
-                                is_mine = True
-                                break
-                if not is_mine:
-                    return {"active": False, "session_id": None, "other_faculty_active": True}
+    if user.get("role") == "teacher" and active_sess:
+        if not _teacher_owns_session(user.get("sub"), active_sess):
+            return {"active": False, "session_id": None, "other_faculty_active": True}
     return {
         "active": True,
         "session_id": sid,
@@ -1133,7 +1341,9 @@ def enroll_student_api(data: EnrollModel, user: dict = Depends(get_current_user)
     return {"status": "started"}
 
 @app.get("/api/enroll/status")
-def enroll_status():
+def enroll_status(user: dict = Depends(get_current_user)):
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Only administrators can check enrollment status")
     with _enroll_lock:  # #7 Fix: thread-safe read
         return dict(_enroll_result)
 
@@ -1203,7 +1413,36 @@ def enroll_student_client_frames(data: ClientEnrollModel, user: dict = Depends(g
     return {"status": "ok", "message": f"Successfully enrolled {data.name} ({data.roll_no})!"}
 
 # Export
-# #6 Fix: Require admin/teacher to export attendance data
+# #6 Fix: Require admin/teacher to export attendance data (strictly scoped for teachers)
+def _export_scoped_dataframe(from_date, to_date, subject_id, department, year, user):
+    from config import USE_FIREBASE
+    if USE_FIREBASE:
+        from firebase_db import _get_export_rows
+        rows = _get_export_rows(from_date, to_date, subject_id)
+        dicts = [dict(r) for r in rows]
+    else:
+        from models_sqlite import _export_query, get_conn
+        conn = get_conn()
+        raw = _export_query(conn, from_date=from_date, to_date=to_date, subject_id=subject_id)
+        conn.close()
+        cols = ["roll_no", "name", "department", "year", "academic_year", "subject_code", "subject_name", "date", "time", "confidence"]
+        dicts = [dict(zip(cols, r)) for r in raw]
+
+    if department:
+        dicts = [d for d in dicts if d.get("department") == department]
+    if year:
+        dicts = [d for d in dicts if d.get("year") == year]
+
+    if user.get("role") == "teacher":
+        from models import get_user
+        td = get_user(user.get("sub"))
+        mapped_subjects = td.get("subjects", []) if td else []
+        mapped_classes = td.get("classes", []) if td else []
+        dicts = _filter_by_teacher(dicts, mapped_subjects, mapped_classes)
+
+    return pd.DataFrame(dicts, columns=["roll_no", "name", "department", "year", "academic_year", "subject_code", "subject_name", "date", "time", "confidence"])
+
+
 @app.get("/api/export/csv")
 def export_csv(
     from_date: Optional[str] = Query(None),
@@ -1220,6 +1459,12 @@ def export_csv(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Date range is required. Please select both 'from_date' and 'to_date'."
         )
+    if user.get("role") == "teacher":
+        df = _export_scoped_dataframe(from_date, to_date, subject_id, department, year, user)
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".csv")
+        df.to_csv(tmp.name, index=False)
+        tmp.close()
+        return FileResponse(tmp.name, media_type="text/csv", filename="attendance.csv")
     path = export_to_csv(from_date=from_date, to_date=to_date, subject_id=subject_id, department=department, year=year)
     return FileResponse(path, media_type="text/csv", filename="attendance.csv")
 
@@ -1239,6 +1484,13 @@ def export_excel_endpoint(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Date range is required. Please select both 'from_date' and 'to_date'."
         )
+    if user.get("role") == "teacher":
+        df = _export_scoped_dataframe(from_date, to_date, subject_id, department, year, user)
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx")
+        df.to_excel(tmp.name, index=False)
+        tmp.close()
+        return FileResponse(tmp.name, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            filename="attendance.xlsx")
     path = export_to_excel(from_date=from_date, to_date=to_date, subject_id=subject_id, department=department, year=year)
     return FileResponse(path, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         filename="attendance.xlsx")
@@ -1247,6 +1499,17 @@ def export_excel_endpoint(
 def add_manual_attendance(data: ManualAttendanceModel, user: dict = Depends(get_current_user)):
     if user.get("role") not in ["admin", "teacher"]:
         raise HTTPException(status_code=403, detail="Unauthorized")
+    if user.get("role") == "teacher":
+        from models import get_student
+        st = get_student(data.roll_no)
+        if not st:
+            raise HTTPException(status_code=400, detail="Student roll number not found in database.")
+        if not _teacher_can_access_student(user.get("sub"), st):
+            raise HTTPException(status_code=403, detail="Access denied: student is not in your assigned classes")
+        all_s = get_all_sessions()
+        sess_doc = next((s for s in all_s if str(s.get("id")) == str(data.session_id)), None)
+        if not sess_doc or not _teacher_owns_session(user.get("sub"), sess_doc):
+            raise HTTPException(status_code=403, detail="Access denied: you do not own this session")
     result = mark_attendance(data.roll_no, data.session_id, confidence=None, date_override=data.date, force=True)
     if result == "marked":
         return {"status": "ok", "message": "Attendance marked successfully"}
@@ -1263,6 +1526,15 @@ def add_manual_attendance(data: ManualAttendanceModel, user: dict = Depends(get_
 def delete_manual_attendance(session_id: str, roll_no: str, user: dict = Depends(get_current_user)):
     if user.get("role") not in ["admin", "teacher"]:
         raise HTTPException(status_code=403, detail="Unauthorized")
+    if user.get("role") == "teacher":
+        from models import get_student
+        st = get_student(roll_no)
+        all_s = get_all_sessions()
+        sess_doc = next((s for s in all_s if str(s.get("id")) == str(session_id)), None)
+        if not sess_doc or not _teacher_owns_session(user.get("sub"), sess_doc):
+            raise HTTPException(status_code=403, detail="Access denied: you do not own this session")
+        if st and not _teacher_can_access_student(user.get("sub"), st):
+            raise HTTPException(status_code=403, detail="Access denied: student is not in your assigned classes")
     from models import delete_attendance
     success = delete_attendance(roll_no, session_id)
     if success:
@@ -1273,6 +1545,17 @@ def delete_manual_attendance(session_id: str, roll_no: str, user: dict = Depends
 def update_manual_attendance(session_id: str, roll_no: str, data: UpdateAttendanceModel, user: dict = Depends(get_current_user)):
     if user.get("role") not in ["admin", "teacher"]:
         raise HTTPException(status_code=403, detail="Unauthorized")
+    if user.get("role") == "teacher":
+        from models import get_student
+        all_s = get_all_sessions()
+        sess_doc = next((s for s in all_s if str(s.get("id")) == str(session_id)), None)
+        if not sess_doc or not _teacher_owns_session(user.get("sub"), sess_doc):
+            raise HTTPException(status_code=403, detail="Access denied: you do not own this session")
+        st_old = get_student(roll_no)
+        st_new = get_student(data.new_roll_no)
+        if (st_old and not _teacher_can_access_student(user.get("sub"), st_old)) or \
+           (st_new and not _teacher_can_access_student(user.get("sub"), st_new)):
+            raise HTTPException(status_code=403, detail="Access denied: student is not in your assigned classes")
     from models import update_attendance
     result = update_attendance(roll_no, session_id, data.new_roll_no, data.time)
     if result == "duplicate":
@@ -1291,6 +1574,8 @@ def student_subject_attendance(roll_no: str, user: dict = Depends(get_current_us
     student = get_student(roll_no)
     if not student:
         raise HTTPException(status_code=404, detail="Student not found")
+    if user.get("role") == "teacher" and not _teacher_can_access_student(user.get("sub"), student):
+        raise HTTPException(status_code=403, detail="Access denied: student is not in your assigned classes")
     
     dept = student.get("department", "")
     year = student.get("year", "")
@@ -1646,6 +1931,8 @@ def student_subjects(roll_no: str, user: dict = Depends(get_current_user)):
     student = get_student(roll_no)
     if not student:
         raise HTTPException(status_code=404, detail="Student not found")
+    if user.get("role") == "teacher" and not _teacher_can_access_student(user.get("sub"), student):
+        raise HTTPException(status_code=403, detail="Access denied: student is not in your assigned classes")
     dept = student.get("department", "")
     year = student.get("year", "")
     ay   = student.get("academic_year", "")
@@ -1685,15 +1972,21 @@ def add_teacher(req: TeacherModel, user: dict = Depends(get_current_user)):
 
     if get_user(username):
         return {"status": "duplicate", "message": f"Username '{username}' already exists"}
-        
-    teacher_password = req.password.strip() if req.password and req.password.strip() else username
+
+    if req.password and req.password.strip():
+        ok_strength, strength_err = validate_password_strength(req.password.strip())
+        if not ok_strength:
+            raise HTTPException(status_code=400, detail=strength_err)
+        teacher_password = req.password.strip()
+    else:
+        teacher_password = f"Vt{secrets.token_hex(4)}9"
     add_user(
         username=username,
         password_hash=get_password_hash(teacher_password),
         role="teacher",
         name=req.name.strip()
     )
-    return {"status": "ok", "message": f"Teacher registered successfully! Login ID: {username}, Default Password: {teacher_password}"}
+    return {"status": "ok", "message": f"Teacher registered successfully! Login ID: {username}, Initial Password: {teacher_password}"}
 
 @app.delete("/api/teachers/{username}")
 def delete_teacher(username: str, user: dict = Depends(get_current_user)):
@@ -1710,16 +2003,24 @@ def edit_teacher(username: str, data: UpdateTeacherModel, user: dict = Depends(g
     if user.get("role") != "admin":
         raise HTTPException(status_code=403, detail="Unauthorized")
     from models import get_user, update_user
+    from models_sqlite import bump_user_token_version
     if not get_user(username):
         raise HTTPException(status_code=404, detail="Teacher not found")
-    
+
     update_data = {
         "name": data.name.strip()
     }
+    pwd_changed = False
     if data.password and data.password.strip():
+        ok_strength, strength_err = validate_password_strength(data.password.strip())
+        if not ok_strength:
+            raise HTTPException(status_code=400, detail=strength_err)
         update_data["password_hash"] = get_password_hash(data.password.strip())
-        
+        pwd_changed = True
+
     update_user(username, update_data)
+    if pwd_changed:
+        bump_user_token_version(username)
     return {"status": "ok"}
 
 @app.get("/api/teachers/{username}/mappings")
@@ -1884,6 +2185,11 @@ def student_calendar(
     """Return day-by-day attendance for a student for a given month."""
     if user.get("role") == "student" and user.get("reference_id") != roll_no:
         raise HTTPException(status_code=403, detail="Access denied")
+    if user.get("role") == "teacher":
+        from models import get_student
+        st = get_student(roll_no)
+        if not st or not _teacher_can_access_student(user.get("sub"), st):
+            raise HTTPException(status_code=403, detail="Access denied: student is not in your assigned classes")
     from models import get_student_history, get_all_sessions
     from datetime import datetime
     try:
@@ -2046,6 +2352,11 @@ def export_summary(
             if department and rd.get("department") != department: continue
             if year and rd.get("year") != year: continue
             filtered.append(rd)
+    if user.get("role") == "teacher":
+        td = get_user(user.get("sub"))
+        mapped_subjects = td.get("subjects", []) if td else []
+        mapped_classes = td.get("classes", []) if td else []
+        filtered = _filter_by_teacher(filtered, mapped_subjects, mapped_classes)
     for ri, rd in enumerate(filtered, 2):
         vals = [rd["roll_no"], rd["name"], rd["department"], rd["year"], rd["subject_code"], rd["subject_name"], rd["date"], rd["time"]]
         for ci, v in enumerate(vals, 1):
@@ -2083,8 +2394,9 @@ def process_client_frame(data: ClientFrameModel, user: dict = Depends(get_curren
 
     session_id = data.session_id or _get("active_session_id")
     cfg = load_settings()
-    thresh = data.threshold if data.threshold is not None else float(cfg.get("threshold", 0.53))
-    anti_spoof = data.anti_spoofing if data.anti_spoofing is not None else bool(cfg.get("anti_spoofing", True))
+    # Always enforce server-side recognition threshold & anti-spoofing policy (ignore client overrides)
+    thresh = float(cfg.get("threshold", DEFAULT_THRESHOLD))
+    anti_spoof = bool(cfg.get("anti_spoofing", True))
     strict_level = cfg.get("liveness_strictness", "medium")
 
     with _lock:
@@ -2096,6 +2408,9 @@ def process_client_frame(data: ClientFrameModel, user: dict = Depends(get_curren
     if session_id:
         all_sess = get_all_sessions()
         session_info = next((s for s in all_sess if str(s.get("id")) == str(session_id)), None)
+        if user.get("role") == "teacher":
+            if not session_info or not _teacher_owns_session(user.get("sub"), session_info):
+                raise HTTPException(status_code=403, detail="Access denied: you do not own this attendance session")
 
     session_class_parts = [
         p for p in [
@@ -2351,6 +2666,8 @@ def notify_defaulters(req: DefaulterNoticeRequest, user: dict = Depends(get_curr
     student = get_student(req.roll_no)
     if not student:
         raise HTTPException(status_code=404, detail="Student not found")
+    if user.get("role") == "teacher" and not _teacher_can_access_student(user.get("sub"), student):
+        raise HTTPException(status_code=403, detail="Access denied: student is not in your assigned classes")
 
     notice_id = f"WARN-{req.roll_no}-{int(time.time())}"
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -2399,6 +2716,8 @@ def get_session_roster(session_id: str, user: dict = Depends(get_current_user)):
     session_info = next((s for s in all_sess if str(s.get("id")) == str(session_id)), None)
     if not session_info:
         raise HTTPException(status_code=404, detail="Session not found")
+    if user.get("role") == "teacher" and not _teacher_owns_session(user.get("sub"), session_info):
+        raise HTTPException(status_code=403, detail="Access denied: you do not own this session")
 
     all_students = get_all_students()
     cohort_students = [s for s in all_students if student_matches_session(s, session_info)[0]]
@@ -2475,11 +2794,18 @@ def list_security_incidents(
     limit: int = Query(100, ge=1, le=500),
     user: dict = Depends(get_current_user),
 ):
-    """Fetch spoof and wrong-class security incidents (Admin & Teacher)."""
+    """Fetch spoof and wrong-class security incidents (Admin & Teacher, class-scoped for teachers)."""
     if user.get("role") not in ["admin", "teacher"]:
         raise HTTPException(status_code=403, detail="Unauthorized")
     from models_sqlite import get_security_incidents
-    return get_security_incidents(session_id=session_id, limit=limit)
+    incidents = get_security_incidents(session_id=session_id, limit=limit)
+    if user.get("role") == "teacher":
+        all_s = get_all_sessions()
+        owned_ids = {str(s.get("id")) for s in all_s if _teacher_owns_session(user.get("sub"), s)}
+        if session_id and str(session_id) not in owned_ids:
+            raise HTTPException(status_code=403, detail="Access denied: you do not own this session")
+        incidents = [inc for inc in incidents if str(inc.get("session_id")) in owned_ids]
+    return incidents
 
 
 @app.delete("/api/incidents/{incident_id}")
@@ -2493,26 +2819,73 @@ def remove_security_incident(incident_id: int, user: dict = Depends(get_current_
     return {"status": "ok"}
 
 
+@app.get("/api/reports/verify")
+def verify_attendance_transcript(
+    request: Request,
+    token: str = Query(..., description="HMAC-SHA256 signed transcript token from QR code"),
+    format: Optional[str] = Query(None),
+):
+    """
+    Cryptographically verify a VisionTrack PDF transcript QR token using HMAC-SHA256.
+    Returns JSON when ?format=json or Accept: application/json, otherwise a verification webpage.
+    """
+    valid, claims, err = verify_transcript_token(token)
+    wants_json = (format == "json") or ("application/json" in (request.headers.get("accept") or "").lower())
+
+    if wants_json:
+        if valid:
+            return JSONResponse({"valid": True, "claims": claims})
+        return JSONResponse({"valid": False, "error": err}, status_code=400)
+
+    if valid:
+        roll_esc = html.escape(str(claims.get("roll_no", "")))
+        name_esc = html.escape(str(claims.get("name", "")))
+        dept_esc = html.escape(str(claims.get("dept", "")))
+        pct_esc = html.escape(str(claims.get("pct", 0)))
+        att_esc = html.escape(str(claims.get("att", 0)))
+        tot_esc = html.escape(str(claims.get("tot", 0)))
+        iat_esc = html.escape(str(claims.get("iat", "")))
+        elig = "ELIGIBLE" if claims.get("elig") else "SHORTAGE / DEBARRED"
+        body = f"""<!doctype html><html><head><meta charset="utf-8"><title>VisionTrack Transcript Verification</title>
+        <style>body{{font-family:system-ui,sans-serif;background:#f8fafc;color:#0f172a;padding:32px;}}
+        .card{{max-width:540px;margin:0 auto;background:#fff;border:1px solid #cbd5e1;border-radius:12px;padding:24px;}}
+        .badge{{display:inline-block;padding:6px 12px;border-radius:999px;background:#d1fae5;color:#065f46;font-weight:700;font-size:13px;}}
+        table{{width:100%;border-collapse:collapse;margin-top:16px;}}td{{padding:8px 4px;border-bottom:1px solid #e2e8f0;font-size:14px;}}
+        td:first-child{{color:#64748b;width:40%;}}</style></head><body>
+        <div class="card"><div class="badge">&#10003; AUTHENTIC HMAC-SHA256 VERIFIED TRANSCRIPT</div>
+        <h2 style="margin:14px 0 4px;">VisionTrack Official Attendance Record</h2>
+        <table>
+          <tr><td>Student Name</td><td><b>{name_esc}</b></td></tr>
+          <tr><td>Roll Number</td><td><b>{roll_esc}</b></td></tr>
+          <tr><td>Department</td><td>{dept_esc}</td></tr>
+          <tr><td>Attendance</td><td><b>{att_esc} / {tot_esc} ({pct_esc}%)</b></td></tr>
+          <tr><td>Eligibility</td><td><b>{elig}</b></td></tr>
+          <tr><td>Issued At (UTC)</td><td>{iat_esc}</td></tr>
+        </table></div></body></html>"""
+        return HTMLResponse(content=body, status_code=200)
+
+    err_esc = html.escape(str(err))
+    body = f"""<!doctype html><html><head><meta charset="utf-8"><title>VisionTrack Verification Failed</title>
+    <style>body{{font-family:system-ui,sans-serif;background:#f8fafc;color:#0f172a;padding:32px;}}
+    .card{{max-width:540px;margin:0 auto;background:#fff;border:1px solid #fecaca;border-radius:12px;padding:24px;}}
+    .badge{{display:inline-block;padding:6px 12px;border-radius:999px;background:#fee2e2;color:#991b1b;font-weight:700;font-size:13px;}}</style></head><body>
+    <div class="card"><div class="badge">&#10007; VERIFICATION FAILED</div>
+    <h2 style="margin:14px 0 8px;">Invalid or Tampered Transcript</h2>
+    <p style="color:#475569;font-size:14px;">{err_esc}</p></div></body></html>"""
+    return HTMLResponse(content=body, status_code=400)
+
+
 @app.get("/api/reports/pdf")
 def download_pdf_report(
+    request: Request,
     roll_no: str = Query(...),
     from_date: Optional[str] = Query(None),
     to_date: Optional[str] = Query(None),
-    token: Optional[str] = Query(None),
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(HTTPBearer(auto_error=False))
+    user: dict = Depends(get_user_from_header_or_query),
 ):
     """
-    Generates and returns an official PDF Attendance Transcript with QR Verification.
+    Generates and returns an official PDF Attendance Transcript with HMAC-SHA256 Signed QR Verification.
     """
-    auth_token = credentials.credentials if credentials else token
-    if not auth_token:
-        raise HTTPException(status_code=401, detail="Authentication required")
-        
-    try:
-        user = jwt.decode(auth_token, SECRET_KEY, algorithms=[ALGORITHM])
-    except jwt.PyJWTError:
-        raise HTTPException(status_code=401, detail="Invalid token")
-
     if user.get("role") == "student" and user.get("reference_id") != roll_no:
         raise HTTPException(status_code=403, detail="Access denied")
 
@@ -2520,6 +2893,8 @@ def download_pdf_report(
     student = get_student(roll_no)
     if not student:
         raise HTTPException(status_code=404, detail="Student record not found")
+    if user.get("role") == "teacher" and not _teacher_can_access_student(user.get("sub"), student):
+        raise HTTPException(status_code=403, detail="Access denied: student is not in your assigned classes")
 
     from models import get_subjects_for_class, get_all_subjects
     dept = student.get("department", "")
@@ -2535,6 +2910,7 @@ def download_pdf_report(
 
     history = get_student_history(roll_no)
     all_sessions = get_all_sessions()
+    verify_base = (os.environ.get("PUBLIC_URL") or str(request.base_url)).rstrip("/")
 
     pdf_buffer = create_attendance_pdf(
         student=student,
@@ -2542,7 +2918,8 @@ def download_pdf_report(
         history=history,
         all_sessions=all_sessions,
         from_date=from_date,
-        to_date=to_date
+        to_date=to_date,
+        verify_base_url=verify_base,
     )
 
     filename = f"VisionTrack_Report_{roll_no}_{datetime.now().strftime('%Y%m%d')}.pdf"
@@ -2570,7 +2947,7 @@ def update_system_settings(data: SettingsUpdateModel, user: dict = Depends(get_c
     
     with _lock:
         _state["recognizer"] = FrameSkipRecognizer(
-            threshold=float(new_settings.get("threshold", 0.60)),
+            threshold=float(new_settings.get("threshold", DEFAULT_THRESHOLD)),
             anti_spoofing=bool(new_settings.get("anti_spoofing", True))
         )
 
@@ -2578,23 +2955,13 @@ def update_system_settings(data: SettingsUpdateModel, user: dict = Depends(get_c
 
 
 @app.get("/api/backup/download")
-def download_system_backup(
-    token: Optional[str] = Query(None),
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(HTTPBearer(auto_error=False))
-):
+def download_system_backup(user: dict = Depends(get_user_from_header_or_query)):
     """
-    Creates and returns a ZIP archive of the database, face embeddings, settings, and photos.
+    Creates and returns a ZIP archive of the SQLite database, JSON face embeddings, settings, and photos.
+    Never includes secret keys or pickle files.
     """
-    auth_token = credentials.credentials if credentials else token
-    if not auth_token:
-        raise HTTPException(status_code=401, detail="Authentication required")
-        
-    try:
-        payload = jwt.decode(auth_token, SECRET_KEY, algorithms=[ALGORITHM])
-        if payload.get("role") != "admin":
-            raise HTTPException(status_code=403, detail="Only administrators can download backups")
-    except jwt.PyJWTError:
-        raise HTTPException(status_code=401, detail="Invalid token")
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Only administrators can download backups")
 
     tmp_dir = tempfile.mkdtemp()
     zip_path = os.path.join(tmp_dir, f"visiontrack_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip")
@@ -2602,15 +2969,17 @@ def download_system_backup(
     with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
         if os.path.exists(DB_FILE):
             zipf.write(DB_FILE, arcname="database/attendance.db")
-        if os.path.exists(FACE_DB_PATH):
-            zipf.write(FACE_DB_PATH, arcname="database/embeddings.pkl")
+        if os.path.exists(FACE_DB_JSON_PATH):
+            zipf.write(FACE_DB_JSON_PATH, arcname="database/embeddings.json")
         if os.path.exists(SETTINGS_FILE):
             zipf.write(SETTINGS_FILE, arcname="database/system_settings.json")
         if os.path.exists(FACES_DIR):
             for root, dirs, files in os.walk(FACES_DIR):
                 for file in files:
+                    if not re.match(r"^[A-Za-z0-9._-]+\.(jpg|jpeg|png)$", file, re.IGNORECASE):
+                        continue
                     file_path = os.path.join(root, file)
-                    arcname = os.path.relpath(file_path, os.path.dirname(FACES_DIR))
+                    arcname = os.path.relpath(file_path, os.path.dirname(FACES_DIR)).replace("\\", "/")
                     zipf.write(file_path, arcname=arcname)
 
     return FileResponse(
@@ -2623,12 +2992,18 @@ def download_system_backup(
 @app.post("/api/backup/restore")
 async def restore_system_backup(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
     """
-    Restores database, embeddings, and face files from an uploaded ZIP archive.
+    Securely restores allowlisted backup files from an uploaded ZIP archive.
+    Prevents Zip Slip, arbitrary file overwrite, symlink attacks, and pickle RCE.
+    Only accepts:
+      - database/attendance.db (verified SQLite 3 header)
+      - database/embeddings.json (validated JSON float-vector schema)
+      - database/system_settings.json (validated JSON object)
+      - faces/<roll_no>/<image>.(jpg|jpeg|png) (verified decodable image)
     """
     if user.get("role") != "admin":
         raise HTTPException(status_code=403, detail="Only administrators can restore backups")
 
-    if not file.filename.endswith(".zip"):
+    if not file.filename or not file.filename.lower().endswith(".zip"):
         raise HTTPException(status_code=400, detail="Invalid file type. Please upload a .zip backup archive.")
 
     tmp_dir = tempfile.mkdtemp()
@@ -2637,11 +3012,90 @@ async def restore_system_backup(file: UploadFile = File(...), user: dict = Depen
     with open(zip_dest, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
+    staged_files: List[tuple] = []  # (target_path, raw_bytes)
+    MAX_TOTAL_BYTES = 100 * 1024 * 1024
+    MAX_FILES = 2000
+    SQLITE_HEADER = b"SQLite format 3\x00"
+
     try:
-        with zipfile.ZipFile(zip_dest, 'r') as zipf:
-            zipf.extractall(BASE_DIR)
+        if not zipfile.is_zipfile(zip_dest):
+            raise HTTPException(status_code=400, detail="Uploaded file is not a valid ZIP archive.")
+
+        with zipfile.ZipFile(zip_dest, "r") as zipf:
+            infos = [i for i in zipf.infolist() if not i.is_dir()]
+            if len(infos) > MAX_FILES:
+                raise HTTPException(status_code=400, detail="Backup archive contains too many files.")
+
+            total_bytes = 0
+            for info in infos:
+                # Reject symlinks
+                unix_mode = (info.external_attr >> 16) & 0o170000
+                if unix_mode == 0o120000:
+                    raise HTTPException(status_code=400, detail=f"Symlinks are not permitted in backups: {info.filename}")
+
+                # Normalize & reject path traversal / absolute paths / drive letters
+                norm = info.filename.replace("\\", "/")
+                if norm.startswith("/") or ".." in norm.split("/") or ":" in norm:
+                    raise HTTPException(status_code=400, detail=f"Unsafe path in backup archive: {info.filename}")
+
+                total_bytes += info.file_size
+                if total_bytes > MAX_TOTAL_BYTES:
+                    raise HTTPException(status_code=400, detail="Backup archive exceeds maximum uncompressed size limit.")
+
+                raw_bytes = zipf.read(info)
+
+                if norm == "database/attendance.db":
+                    if len(raw_bytes) < 16 or raw_bytes[:16] != SQLITE_HEADER:
+                        raise HTTPException(status_code=400, detail="Invalid SQLite database file in backup.")
+                    staged_files.append((DB_FILE, raw_bytes))
+                elif norm == "database/embeddings.json":
+                    try:
+                        parsed = json.loads(raw_bytes.decode("utf-8"))
+                        validate_embeddings_json(parsed)
+                    except Exception as ve:
+                        raise HTTPException(status_code=400, detail=f"Invalid embeddings.json in backup: {ve}")
+                    staged_files.append((FACE_DB_JSON_PATH, raw_bytes))
+                elif norm == "database/system_settings.json":
+                    try:
+                        parsed_cfg = json.loads(raw_bytes.decode("utf-8"))
+                        if not isinstance(parsed_cfg, dict):
+                            raise ValueError("Settings must be a JSON object")
+                    except Exception as se:
+                        raise HTTPException(status_code=400, detail=f"Invalid system_settings.json in backup: {se}")
+                    staged_files.append((SETTINGS_FILE, raw_bytes))
+                elif norm.startswith("faces/"):
+                    parts = norm.split("/")
+                    if len(parts) != 3:
+                        raise HTTPException(status_code=400, detail=f"Disallowed faces path in backup: {norm}")
+                    _, roll_seg, img_seg = parts
+                    if not re.match(r"^[A-Za-z0-9._-]+$", roll_seg) or not re.match(r"^[A-Za-z0-9._-]+\.(jpg|jpeg|png)$", img_seg, re.IGNORECASE):
+                        raise HTTPException(status_code=400, detail=f"Invalid face filename in backup: {norm}")
+                    if len(raw_bytes) > 5 * 1024 * 1024:
+                        raise HTTPException(status_code=400, detail=f"Face image too large: {norm}")
+                    arr = np.frombuffer(raw_bytes, np.uint8)
+                    decoded = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                    if decoded is None:
+                        raise HTTPException(status_code=400, detail=f"Corrupt image in backup: {norm}")
+                    dest = os.path.join(FACES_DIR, roll_seg, img_seg)
+                    staged_files.append((dest, raw_bytes))
+                else:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Disallowed file in backup archive (rejected for security): {norm}",
+                    )
+
+        if not staged_files:
+            raise HTTPException(status_code=400, detail="Backup archive contained no valid VisionTrack data files.")
+
+        # All entries validated — now atomically write staged files into their exact target locations
+        for dest_path, raw_bytes in staged_files:
+            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+            with open(dest_path, "wb") as out_f:
+                out_f.write(raw_bytes)
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to extract backup: {e}")
+        raise HTTPException(status_code=400, detail=f"Failed to restore backup: {e}")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -2649,7 +3103,7 @@ async def restore_system_backup(file: UploadFile = File(...), user: dict = Depen
         _state["db"] = load_face_db()
         _state["last_marked"] = {}
 
-    return {"status": "ok", "message": "System backup successfully restored!"}
+    return {"status": "ok", "message": f"System backup successfully restored ({len(staged_files)} verified files)!"}
 
 
 @app.post("/api/admin/reset-database")
@@ -2702,10 +3156,17 @@ def get_all_notices_endpoint(user: dict = Depends(get_current_user)):
 
 @app.delete("/api/notices/{notice_id}")
 def delete_notice_endpoint(notice_id: int, user: dict = Depends(get_current_user)):
-    """Delete an issued notice (Admin or Faculty)."""
+    """Delete an issued notice (Admin can delete any; Teachers can only delete their own notices)."""
     if user.get("role") not in ["admin", "teacher"]:
         raise HTTPException(status_code=403, detail="Unauthorized")
-    from models import delete_notice
+    from models import delete_notice, get_all_notices
+    if user.get("role") == "teacher":
+        all_n = get_all_notices()
+        target = next((n for n in all_n if int(n.get("id", -1)) == int(notice_id)), None)
+        if not target:
+            raise HTTPException(status_code=404, detail="Notice not found")
+        if str(target.get("sender_id") or "").strip().lower() != str(user.get("sub") or "").strip().lower():
+            raise HTTPException(status_code=403, detail="Teachers can only delete notices they issued")
     ok = delete_notice(notice_id)
     if not ok:
         raise HTTPException(status_code=404, detail="Notice not found or could not be deleted")
@@ -2741,9 +3202,8 @@ def get_unread_notice_count_endpoint(user: dict = Depends(get_current_user)):
 
 
 
-# Mount enrolled face images for reference photo display
-if os.path.exists(FACES_DIR):
-    app.mount("/faces", StaticFiles(directory=FACES_DIR), name="faces")
+# Note: Unauthenticated /faces static mount has been removed for biometric privacy.
+# Face thumbnails are served strictly through authenticated GET /api/faces/{roll_no}/{filename}.
 
 # Mount built React frontend static assets in cloud container deployment
 static_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")

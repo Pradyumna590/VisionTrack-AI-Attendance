@@ -1374,7 +1374,7 @@ export default function Session({ subjects, stats, toast, authFetch, user, tabPa
               </div>
             ) : (
               <img
-                src={`${import.meta.env.DEV ? 'http://' + window.location.hostname + ':8000' : ''}/video_feed?t=${sessionId}`}
+                src={`${import.meta.env.DEV ? 'http://' + window.location.hostname + ':8000' : ''}/video_feed?t=${sessionId}&token=${encodeURIComponent(localStorage.getItem('vt_token') || '')}`}
                 alt="Live Camera Feed"
                 className="video-feed"
                 style={{ width: '100%', height: 'auto', display: 'block' }}
@@ -1500,7 +1500,7 @@ export default function Session({ subjects, stats, toast, authFetch, user, tabPa
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                         <div style={{ textAlign: 'center' }}>
                           <img
-                            src={`/faces/${att.roll_no}/0.jpg`}
+                            src={`/api/faces/${encodeURIComponent(att.roll_no)}/0.jpg?token=${encodeURIComponent(localStorage.getItem('vt_token') || '')}`}
                             onError={(e) => { e.target.style.display = 'none'; }}
                             alt="Enrolled Photo"
                             style={{ width: 42, height: 42, borderRadius: '50%', objectFit: 'cover', border: '2px solid #10B981', display: 'block' }}

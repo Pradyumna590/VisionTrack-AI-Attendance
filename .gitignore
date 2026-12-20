@@ -15,16 +15,19 @@ env/
 serviceAccountKey.json
 *firebase*adminsdk*.json
 
-# Local Database, Embeddings & Backups (Personal Student Data)
+# Local Database, Embeddings, Secrets & Backups (Personal Student Data)
 database/attendance.db
 database/attendance.db-wal
 database/attendance.db-shm
 database/embeddings.pkl
+database/embeddings.json
+database/.jwt_secret
 database/backups/
 *.db
 *.db-wal
 *.db-shm
 *.pkl
+.pytest_cache/
 
 # Keep the lightweight 232KB YuNet neural detector model tracked
 !database/face_detection_yunet_2023mar.onnx

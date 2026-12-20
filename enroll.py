@@ -7,10 +7,10 @@ import cv2
 import os
 import time
 import numpy as np
-from deepface import DeepFace
 from detect import detect_faces, crop_face
 from face_db import load_face_db, save_face_db
-from config import FACES_DIR, NUM_CAPTURES, MODEL_NAME
+from config import FACES_DIR, NUM_CAPTURES, MODEL_NAME, load_settings
+from liveness import check_face_liveness
 
 
 from recognize import get_embedding
@@ -166,7 +166,18 @@ def enroll_student(name, roll_no, force=False, stframe=None):
                 
                 cropped = frame[y1:y2, x1:x2]
                 face_crop = cv2.resize(cropped, (112, 112)) if cropped.size > 0 else None
-                
+
+                if face_crop is not None:
+                    sys_cfg = load_settings()
+                    if sys_cfg.get("anti_spoofing", True):
+                        strict_level = sys_cfg.get("spoof_strictness", "medium")
+                        live_res = check_face_liveness(face_crop, strictness=strict_level, full_frame=frame, face_box=box)
+                        if not live_res.get("is_live", False):
+                            cv2.rectangle(frame, (0, 52), (fw, 94), (0, 0, 180), -1)
+                            cv2.putText(frame, "SPOOF REJECTED: Present a genuine live face",
+                                        (14, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+                            face_crop = None
+
                 if face_crop is not None:
                     img_path = os.path.join(student_dir, f"{count}.jpg")
                     cv2.imwrite(img_path, face_crop)
@@ -243,6 +254,11 @@ def enroll_student_from_images(name, roll_no, image_list, force=False):
 
     embeddings = []
     saved_count = 0
+    spoof_rejected = 0
+    last_spoof_reason = ""
+    sys_cfg = load_settings()
+    anti_spoof_on = bool(sys_cfg.get("anti_spoofing", True))
+    strict_level = sys_cfg.get("spoof_strictness", "medium")
 
     for idx, frame in enumerate(image_list):
         if frame is None:
@@ -263,6 +279,14 @@ def enroll_student_from_images(name, roll_no, image_list, force=False):
             if cropped.size == 0:
                 continue
             face_crop = cv2.resize(cropped, (112, 112))
+
+            if anti_spoof_on:
+                live_res = check_face_liveness(face_crop, strictness=strict_level, full_frame=frame, face_box=box)
+                if not live_res.get("is_live", False):
+                    spoof_rejected += 1
+                    last_spoof_reason = live_res.get("reason", "Photo/screen presentation detected")
+                    print(f"[REJECT] Enrollment liveness failed on frame {idx}: {last_spoof_reason}")
+                    continue
 
             img_path = os.path.join(student_dir, f"{saved_count}.jpg")
             cv2.imwrite(img_path, face_crop)
@@ -290,6 +314,14 @@ def enroll_student_from_images(name, roll_no, image_list, force=False):
             print(f"[WARN] Error processing frame {idx}: {e}")
 
     if saved_count == 0:
+        try:
+            for f in os.listdir(student_dir):
+                os.remove(os.path.join(student_dir, f))
+            os.rmdir(student_dir)
+        except Exception:
+            pass
+        if spoof_rejected > 0:
+            return "failed", f"Enrollment rejected: Liveness check failed ({last_spoof_reason}). A genuine live person must be present."
         return "failed", "No clear face detected in captured images. Please align your face in camera view and try again."
 
     db[clean_roll] = {

@@ -1,14 +1,16 @@
 import { useState, useEffect } from 'react';
 import { Key, Sliders, Shield, Download, Upload, Save, CheckCircle2, RefreshCw, Cpu, Volume2, Bell } from 'lucide-react';
+import { useAuth } from '../AuthContext';
 
 export default function Settings({ user, toast, authFetch }) {
+  const { login } = useAuth();
   const [passwords, setPasswords] = useState({ old_password: '', new_password: '', confirm_password: '' });
   const [loading, setLoading] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
   const [restoring, setRestoring] = useState(false);
 
   const [aiSettings, setAiSettings] = useState({
-    threshold: 0.60,
+    threshold: 0.53,
     cooldown_sec: 10,
     anti_spoofing: true,
     liveness_strictness: 'medium',
@@ -29,7 +31,7 @@ export default function Settings({ user, toast, authFetch }) {
         if (cfg) {
           setAiSettings(prev => ({
             ...prev,
-            threshold: cfg.threshold !== undefined ? Number(cfg.threshold) : 0.60,
+            threshold: cfg.threshold !== undefined ? Number(cfg.threshold) : 0.53,
             cooldown_sec: cfg.cooldown_sec !== undefined ? Number(cfg.cooldown_sec) : 10,
             anti_spoofing: cfg.anti_spoofing !== undefined ? Boolean(cfg.anti_spoofing) : true,
             liveness_strictness: cfg.liveness_strictness || 'medium',
@@ -143,6 +145,10 @@ export default function Settings({ user, toast, authFetch }) {
       toast('New passwords do not match', 'warn');
       return;
     }
+    if (passwords.new_password.trim().length < 8 || !/[A-Za-z]/.test(passwords.new_password) || !/\d/.test(passwords.new_password)) {
+      toast('New password must be at least 8 characters and include both a letter and a number', 'warn');
+      return;
+    }
     setLoading(true);
     try {
       const res = await authFetch('/api/auth/change-password', {
@@ -154,7 +160,10 @@ export default function Settings({ user, toast, authFetch }) {
       });
       const data = await res.json();
       if (res.ok && data.status === 'ok') {
-        toast('Password updated successfully!', 'success');
+        if (data.access_token) {
+          login(user, data.access_token);
+        }
+        toast('Password updated! Previous sessions have been signed out.', 'success');
         setPasswords({ old_password: '', new_password: '', confirm_password: '' });
       } else {
         toast(data.detail || data.message || 'Failed to update password', 'warn');
@@ -196,7 +205,7 @@ export default function Settings({ user, toast, authFetch }) {
                 />
                 <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: 4 }}>
                   <span>0.40 (Strictest)</span>
-                  <span>0.60 (Optimal)</span>
+                  <span>0.53 (Default)</span>
                   <span>0.80 (Lenient)</span>
                 </div>
               </div>
@@ -367,7 +376,7 @@ export default function Settings({ user, toast, authFetch }) {
             <h2 className="metric-title" style={{ fontSize: '1.2rem', margin: 0 }}>System Ledger Backup & Restore</h2>
           </div>
           <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem', marginBottom: 16 }}>
-            Download or restore full snapshots of attendance records, face embeddings (`embeddings.pkl`), student facial database, and system configs.
+            Download or restore validated snapshots of attendance records, JSON face embeddings (`embeddings.json`), student facial database, and system configs.
           </p>
 
           <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap' }}>
