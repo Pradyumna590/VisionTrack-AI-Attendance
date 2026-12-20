@@ -310,8 +310,8 @@ def _clear_login_failures(client_ip: str, username_key: str):
         _login_failures.pop(f"acct:{username_key}", None)
 
 
-def _decode_and_verify_user(token: str) -> dict:
-    """Decode JWT and confirm user still exists with matching token_version (revokes tokens on password change)."""
+def _decode_and_verify_user(token: str, allow_must_change: bool = False) -> dict:
+    """Decode JWT, verify user + token_version, and enforce must_change_password on all non-change routes."""
     if not token:
         raise HTTPException(status_code=401, detail="Authentication required")
     try:
@@ -329,11 +329,20 @@ def _decode_and_verify_user(token: str) -> dict:
     token_tv = int(payload.get("tv") or 1)
     if token_tv != expected_tv:
         raise HTTPException(status_code=401, detail="Token has been revoked. Please sign in again.")
+    if bool(user_doc.get("must_change_password")) and not allow_must_change:
+        raise HTTPException(
+            status_code=403,
+            detail="Password change required before accessing other endpoints. Update your password via /api/auth/change-password.",
+        )
     return payload
 
 
 def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
-    return _decode_and_verify_user(credentials.credentials)
+    return _decode_and_verify_user(credentials.credentials, allow_must_change=False)
+
+
+def get_current_user_allow_must_change(credentials: HTTPAuthorizationCredentials = Depends(security)):
+    return _decode_and_verify_user(credentials.credentials, allow_must_change=True)
 
 
 def get_user_from_header_or_query(
@@ -341,7 +350,7 @@ def get_user_from_header_or_query(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(_optional_security),
 ) -> dict:
     raw = credentials.credentials if credentials else token
-    return _decode_and_verify_user(raw)
+    return _decode_and_verify_user(raw, allow_must_change=False)
 
 # ── Thread-safe State ──────────────────────────────────────────
 _lock = threading.Lock()
@@ -733,10 +742,11 @@ def login(req: LoginRequest, request: Request):
     return {"status": "ok", "access_token": access_token, "user": public_user}
 
 @app.post("/api/auth/change-password")
-def change_password(data: ChangePasswordModel, user: dict = Depends(get_current_user)):
+def change_password(data: ChangePasswordModel, user: dict = Depends(get_current_user_allow_must_change)):
     username = user.get("sub")
     from models import get_user, update_user
     from models_sqlite import bump_user_token_version
+    import config as _cfg_mod
     u = get_user(username)
     if not u:
         raise HTTPException(status_code=404, detail="User not found")
@@ -750,6 +760,14 @@ def change_password(data: ChangePasswordModel, user: dict = Depends(get_current_
     new_hash = get_password_hash(data.new_password.strip())
     update_user(username, {"password_hash": new_hash, "must_change_password": 0})
     new_tv = bump_user_token_version(username)
+
+    # Remove the one-time initial admin password file once admin rotates their password
+    if str(username).strip().lower() == "admin":
+        try:
+            if os.path.isfile(_cfg_mod.INITIAL_ADMIN_PASSWORD_FILE):
+                os.remove(_cfg_mod.INITIAL_ADMIN_PASSWORD_FILE)
+        except Exception:
+            pass
 
     # Rotate token so current session stays authenticated while all prior tokens are revoked
     new_token_data = {
@@ -1026,6 +1044,41 @@ def delete_student_endpoint(roll_no: str, user: dict = Depends(get_current_user)
     with _lock:
         _state["db"] = load_face_db()
     return {"status": "ok"}
+
+
+@app.post("/api/students/{roll_no}/reset-password")
+def reset_student_password_endpoint(roll_no: str, user: dict = Depends(get_current_user)):
+    """Admin only: generate a fresh one-time password for a student and revoke old sessions."""
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Only administrators can reset student passwords")
+    from models import get_student, get_user, add_user, update_user
+    from models_sqlite import bump_user_token_version
+
+    st = get_student(roll_no)
+    if not st:
+        raise HTTPException(status_code=404, detail="Student not found")
+
+    new_pwd = generate_initial_password("VtStu")
+    new_hash = get_password_hash(new_pwd)
+    student_username = str(roll_no).strip().lower()
+    if get_user(student_username):
+        update_user(student_username, {"password_hash": new_hash, "must_change_password": 1})
+        bump_user_token_version(student_username)
+    else:
+        add_user(
+            username=student_username,
+            password_hash=new_hash,
+            role="student",
+            name=st.get("name", roll_no),
+            reference_id=str(roll_no).strip(),
+            must_change_password=1,
+        )
+    return {
+        "status": "ok",
+        "roll_no": roll_no,
+        "initial_password": new_pwd,
+        "message": f"Temporary password generated for {st.get('name', roll_no)}. Student must change it on next login.",
+    }
 
 # #6 Fix: Added auth & teacher-class guard to student history
 @app.get("/api/students/{roll_no}/history")

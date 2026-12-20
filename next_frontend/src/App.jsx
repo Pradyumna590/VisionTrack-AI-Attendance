@@ -87,7 +87,7 @@ function App() {
   };
 
   useEffect(() => {
-    if (!user) return;
+    if (!user || user.must_change_password) return;
     setLoading(true);
     fetchAll().finally(() => setLoading(false));
     const iv = setInterval(fetchAll, 5000);
@@ -268,13 +268,15 @@ function App() {
       </main>
 
       {/* Change Password Modal */}
-      {showChangePassword && (
+      {(showChangePassword || user?.must_change_password) && (
         <ChangePasswordModal
           user={user}
           login={login}
+          logout={logout}
           authFetch={authFetch}
           toast={toast}
-          onClose={() => setShowChangePassword(false)}
+          mandatory={Boolean(user?.must_change_password)}
+          onClose={() => { if (!user?.must_change_password) setShowChangePassword(false); }}
         />
       )}
 
@@ -283,7 +285,7 @@ function App() {
   );
 }
 
-function ChangePasswordModal({ onClose, authFetch, toast, user, login }) {
+function ChangePasswordModal({ onClose, authFetch, toast, user, login, logout, mandatory = false }) {
   const [oldPassword, setOldPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -393,9 +395,15 @@ function ChangePasswordModal({ onClose, authFetch, toast, user, login }) {
         </div>
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 8 }}>
-          <button type="button" onClick={onClose} disabled={saving} className="btn btn-outline">
-            Cancel
-          </button>
+          {mandatory ? (
+            <button type="button" onClick={logout} disabled={saving} className="btn btn-outline">
+              Sign Out
+            </button>
+          ) : (
+            <button type="button" onClick={onClose} disabled={saving} className="btn btn-outline">
+              Cancel
+            </button>
+          )}
           <button type="submit" disabled={saving} className="btn btn-primary">
             {saving ? 'Updating...' : 'Save New Password'}
           </button>

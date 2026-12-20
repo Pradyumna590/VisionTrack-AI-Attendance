@@ -243,13 +243,24 @@ def test_fresh_install_generates_random_admin_password_not_admin123(tmp_path, mo
         body = r_ok.json()
         assert body["user"]["must_change_password"] is True
         tok = body["access_token"]
-        # After changing password, must_change_password clears to False
+        hdr = {"Authorization": f"Bearer {tok}"}
+
+        # Server MUST block all normal endpoints (teachers, backup, stats) until password is changed
+        assert c.get("/api/teachers", headers=hdr).status_code == 403
+        assert c.get("/api/backup/download", headers=hdr).status_code == 403
+        assert c.get("/api/stats", headers=hdr).status_code == 403
+
+        # After changing password, must_change_password clears, bootstrap file is deleted, and API unlocks
         r_chg = c.post(
             "/api/auth/change-password",
-            headers={"Authorization": f"Bearer {tok}"},
+            headers=hdr,
             json={"old_password": generated_pwd, "new_password": "CustomAdminPass99"},
         )
         assert r_chg.status_code == 200
+        assert not os.path.exists(fresh_pw_file)
+        new_tok = r_chg.json()["access_token"]
+        assert c.get("/api/teachers", headers={"Authorization": f"Bearer {new_tok}"}).status_code == 200
+
         r_login2 = c.post("/api/auth/login", json={"username": "admin", "password": "CustomAdminPass99"})
         assert r_login2.status_code == 200
         assert r_login2.json()["user"]["must_change_password"] is False
@@ -272,6 +283,31 @@ def test_new_student_gets_random_password_not_roll_number(client):
     r_ok = client.post("/api/auth/login", json={"username": "25cs777", "password": "VtStuRandom99"})
     assert r_ok.status_code == 200
     assert r_ok.json()["user"]["must_change_password"] is True
+    # Blocked from /api/stats until password is changed
+    stu_tok = r_ok.json()["access_token"]
+    assert client.get("/api/stats", headers={"Authorization": f"Bearer {stu_tok}"}).status_code == 403
+
+
+def test_admin_can_reset_student_password_and_revoke_old_sessions(client, login_as):
+    """Admin can reset a student's password, revoking old tokens and enforcing password change on next login."""
+    old_stu_tok = login_as("25cs001", "StudentPass1")
+    assert client.get("/api/stats", headers={"Authorization": f"Bearer {old_stu_tok}"}).status_code == 200
+
+    # Non-admin cannot reset student password
+    cse_tok = login_as("teacher_cse", "TeachPass456")
+    assert client.post("/api/students/25CS001/reset-password", headers={"Authorization": f"Bearer {cse_tok}"}).status_code == 403
+
+    # Admin resets password -> returns new temporary password and revokes old student token
+    admin_tok = login_as("admin", "AdminPass123")
+    r_rst = client.post("/api/students/25CS001/reset-password", headers={"Authorization": f"Bearer {admin_tok}"})
+    assert r_rst.status_code == 200
+    temp_pwd = r_rst.json()["initial_password"]
+    assert temp_pwd and temp_pwd != "25CS001"
+
+    assert client.get("/api/stats", headers={"Authorization": f"Bearer {old_stu_tok}"}).status_code == 401
+    r_login = client.post("/api/auth/login", json={"username": "25cs001", "password": temp_pwd})
+    assert r_login.status_code == 200
+    assert r_login.json()["user"]["must_change_password"] is True
 
 
 def test_corrupt_sqlite_with_valid_header_rejected_without_breaking_app(client, login_as):

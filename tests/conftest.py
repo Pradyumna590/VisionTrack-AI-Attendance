@@ -81,7 +81,7 @@ def isolated_env(tmp_path, monkeypatch):
         fastapi_app._state["cam"] = None
 
     # Seed clean test entities (update pre-seeded admin password for deterministic tests)
-    models_sqlite.update_user("admin", {"password_hash": get_password_hash("AdminPass123"), "name": "System Admin"})
+    models_sqlite.update_user("admin", {"password_hash": get_password_hash("AdminPass123"), "name": "System Admin", "must_change_password": 0})
     models_sqlite.add_user("teacher_unmapped", get_password_hash("TeachPass123"), "teacher", "Unmapped Faculty")
     models_sqlite.add_user(
         "teacher_cse",
@@ -99,13 +99,13 @@ def isolated_env(tmp_path, monkeypatch):
 
     models_sqlite.add_student("25CS001", "Alice CSE", "alice@test.edu", "CSE", "1st Year", "2025-2026", course="B.Tech")
     if not models_sqlite.add_user("25cs001", get_password_hash("StudentPass1"), "student", "Alice CSE", reference_id="25CS001"):
-        models_sqlite.update_user("25cs001", {"password_hash": get_password_hash("StudentPass1")})
-    models_sqlite.update_user("25CS001", {"password_hash": get_password_hash("StudentPass1")})
+        models_sqlite.update_user("25cs001", {"password_hash": get_password_hash("StudentPass1"), "must_change_password": 0})
+    models_sqlite.update_user("25CS001", {"password_hash": get_password_hash("StudentPass1"), "must_change_password": 0})
 
     models_sqlite.add_student("25EC001", "Bob ECE", "bob@test.edu", "ECE", "1st Year", "2025-2026", course="B.Tech")
     if not models_sqlite.add_user("25ec001", get_password_hash("StudentPass2"), "student", "Bob ECE", reference_id="25EC001"):
-        models_sqlite.update_user("25ec001", {"password_hash": get_password_hash("StudentPass2")})
-    models_sqlite.update_user("25EC001", {"password_hash": get_password_hash("StudentPass2")})
+        models_sqlite.update_user("25ec001", {"password_hash": get_password_hash("StudentPass2"), "must_change_password": 0})
+    models_sqlite.update_user("25EC001", {"password_hash": get_password_hash("StudentPass2"), "must_change_password": 0})
 
     return {
         "tmp_path": tmp_path,
