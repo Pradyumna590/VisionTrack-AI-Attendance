@@ -170,7 +170,7 @@ def enroll_student(name, roll_no, force=False, stframe=None):
                 if face_crop is not None:
                     sys_cfg = load_settings()
                     if sys_cfg.get("anti_spoofing", True):
-                        strict_level = sys_cfg.get("spoof_strictness", "medium")
+                        strict_level = sys_cfg.get("liveness_strictness", "medium")
                         live_res = check_face_liveness(face_crop, strictness=strict_level, full_frame=frame, face_box=box)
                         if not live_res.get("is_live", False):
                             cv2.rectangle(frame, (0, 52), (fw, 94), (0, 0, 180), -1)
@@ -258,7 +258,7 @@ def enroll_student_from_images(name, roll_no, image_list, force=False):
     last_spoof_reason = ""
     sys_cfg = load_settings()
     anti_spoof_on = bool(sys_cfg.get("anti_spoofing", True))
-    strict_level = sys_cfg.get("spoof_strictness", "medium")
+    strict_level = sys_cfg.get("liveness_strictness", "medium")
 
     for idx, frame in enumerate(image_list):
         if frame is None:

@@ -22,6 +22,7 @@ database/attendance.db-shm
 database/embeddings.pkl
 database/embeddings.json
 database/.jwt_secret
+database/.initial_admin_password
 database/backups/
 *.db
 *.db-wal

@@ -6,6 +6,7 @@ import re
 import html
 import json
 import secrets
+import sqlite3
 import cv2
 import time
 import threading
@@ -30,6 +31,7 @@ import jwt
 from auth import (
     verify_password, create_access_token, SECRET_KEY, ALGORITHM,
     get_password_hash, validate_password_strength, verify_transcript_token,
+    generate_initial_password,
 )
 import pandas as pd
 from pdf_generator import create_attendance_pdf
@@ -54,12 +56,6 @@ async def lifespan(app: FastAPI):
     from models import init_db
     init_db()
     create_auto_backup()
-    import warnings
-    warnings.warn(
-        "[Security] Default seeded credentials (admin/admin123, faculty1/faculty123, "
-        "2024CS01/student123) exist on a fresh install. Change them before going live!",
-        UserWarning, stacklevel=1,
-    )
     # Warm up ArcFace and MiniFASNet anti-spoofing in background threads after uvicorn is ready
     warmup_arcface()
     from liveness import warmup_liveness
@@ -264,12 +260,15 @@ class NoticeCreateModel(BaseModel):
 security = HTTPBearer()
 _optional_security = HTTPBearer(auto_error=False)
 
-# ── Sliding-Window Login Rate Limiter ──────────────────────────
+# ── Sliding-Window Login Rate Limiter (Campus-WiFi / NAT safe) ──
+# Primary brute-force lock is strictly per-account so failed attempts on one account
+# never lock out unrelated students/faculty sharing the same campus NAT IP address.
+# A separate high IP ceiling guards against massive automated credential-stuffing floods.
 _login_rate_lock = threading.Lock()
 _login_failures: Dict[str, List[float]] = {}
-LOGIN_MAX_ATTEMPTS_PER_ACCOUNT = 5
-LOGIN_MAX_ATTEMPTS_PER_IP = 15
-LOGIN_WINDOW_SECONDS = 300
+LOGIN_MAX_ATTEMPTS_PER_ACCOUNT = int(os.environ.get("LOGIN_MAX_ATTEMPTS_PER_ACCOUNT", 5))
+LOGIN_MAX_ATTEMPTS_PER_IP = int(os.environ.get("LOGIN_MAX_ATTEMPTS_PER_IP", 200))
+LOGIN_WINDOW_SECONDS = int(os.environ.get("LOGIN_WINDOW_SECONDS", 300))
 
 
 def reset_login_rate_limiter():
@@ -280,7 +279,7 @@ def reset_login_rate_limiter():
 
 def _check_login_rate_limit(client_ip: str, username_key: str):
     now = time.time()
-    acct_key = f"acct:{client_ip}:{username_key}"
+    acct_key = f"acct:{username_key}"
     ip_key = f"ip:{client_ip}"
     with _login_rate_lock:
         acct_hits = [t for t in _login_failures.get(acct_key, []) if now - t < LOGIN_WINDOW_SECONDS]
@@ -300,7 +299,7 @@ def _check_login_rate_limit(client_ip: str, username_key: str):
 def _record_login_failure(client_ip: str, username_key: str):
     now = time.time()
     with _login_rate_lock:
-        for k in (f"acct:{client_ip}:{username_key}", f"ip:{client_ip}"):
+        for k in (f"acct:{username_key}", f"ip:{client_ip}"):
             hits = [t for t in _login_failures.get(k, []) if now - t < LOGIN_WINDOW_SECONDS]
             hits.append(now)
             _login_failures[k] = hits
@@ -308,7 +307,7 @@ def _record_login_failure(client_ip: str, username_key: str):
 
 def _clear_login_failures(client_ip: str, username_key: str):
     with _login_rate_lock:
-        _login_failures.pop(f"acct:{client_ip}:{username_key}", None)
+        _login_failures.pop(f"acct:{username_key}", None)
 
 
 def _decode_and_verify_user(token: str) -> dict:
@@ -730,6 +729,7 @@ def login(req: LoginRequest, request: Request):
     }
     access_token = create_access_token(data=token_data)
     public_user = {k: v for k, v in token_data.items() if k != "tv"}
+    public_user["must_change_password"] = bool(user_doc.get("must_change_password"))
     return {"status": "ok", "access_token": access_token, "user": public_user}
 
 @app.post("/api/auth/change-password")
@@ -748,7 +748,7 @@ def change_password(data: ChangePasswordModel, user: dict = Depends(get_current_
         raise HTTPException(status_code=400, detail=strength_err)
 
     new_hash = get_password_hash(data.new_password.strip())
-    update_user(username, {"password_hash": new_hash})
+    update_user(username, {"password_hash": new_hash, "must_change_password": 0})
     new_tv = bump_user_token_version(username)
 
     # Rotate token so current session stays authenticated while all prior tokens are revoked
@@ -1310,25 +1310,36 @@ def enroll_student_api(data: EnrollModel, user: dict = Depends(get_current_user)
         with _lock:
             _state["db"] = load_face_db()
         if res is True:
-            _set_enroll_result("success")  # #7 Fix: thread-safe write
+            initial_pwd = None
             try:
-                from models import get_student, add_user
+                from models import get_student, get_user, add_user
+                student_username = data.roll_no.strip().lower()
                 if get_student(data.roll_no):
                     update_student(data.roll_no, data.name, data.email,
                                    department=data.dept, year=data.year, academic_year=data.academic_year, course=data.course)
+                    if not get_user(student_username):
+                        initial_pwd = generate_initial_password("VtStu")
+                        add_user(
+                            username=student_username,
+                            password_hash=get_password_hash(initial_pwd),
+                            role="student",
+                            name=data.name.strip(),
+                            reference_id=data.roll_no.strip(),
+                            must_change_password=1,
+                        )
                 else:
-                    add_student(data.roll_no, data.name, data.email, data.dept, data.year, data.academic_year, course=data.course)
-
-                student_username = data.roll_no.strip().lower()
-                add_user(
-                    username=student_username,
-                    password_hash=get_password_hash(data.roll_no.strip()),
-                    role="student",
-                    name=data.name.strip(),
-                    reference_id=data.roll_no.strip()
-                )
+                    initial_pwd = generate_initial_password("VtStu")
+                    add_student(
+                        data.roll_no, data.name, data.email, data.dept, data.year,
+                        data.academic_year, course=data.course, initial_password=initial_pwd
+                    )
             except Exception as e:
                 print(f"[Enroll API] Error creating student credentials: {e}")
+            msg = (
+                f"Enrolled {data.name} ({data.roll_no})! One-time initial password: {initial_pwd}"
+                if initial_pwd else f"Updated enrollment for {data.name} ({data.roll_no})!"
+            )
+            _set_enroll_result("success", msg)  # #7 Fix: thread-safe write
         elif res == "exists" or res == "face_exists":
             msg = getattr(fq, '_last_error', None) or "Student already enrolled. Enable Overwrite."
             _set_enroll_result("exists", msg)  # #7
@@ -1387,30 +1398,44 @@ def enroll_student_client_frames(data: ClientEnrollModel, user: dict = Depends(g
     if status_code in ["exists", "face_exists", "failed"]:
         raise HTTPException(status_code=400, detail=message)
 
-    # Save student in database and create login credentials
+    # Save student in database and create login credentials with a random strong initial password
+    initial_pwd = None
     try:
-        from models import get_student, add_student, update_student, add_user
+        from models import get_student, get_user, add_student, update_student, add_user
+        student_username = data.roll_no.strip().lower()
         if get_student(data.roll_no):
             update_student(data.roll_no, data.name, data.email,
                            department=data.dept, year=data.year, academic_year=data.academic_year, course=data.course)
+            if not get_user(student_username):
+                initial_pwd = generate_initial_password("VtStu")
+                add_user(
+                    username=student_username,
+                    password_hash=get_password_hash(initial_pwd),
+                    role="student",
+                    name=data.name.strip(),
+                    reference_id=data.roll_no.strip(),
+                    must_change_password=1,
+                )
         else:
-            add_student(data.roll_no, data.name, data.email, data.dept, data.year, data.academic_year, course=data.course)
-
-        student_username = data.roll_no.strip().lower()
-        add_user(
-            username=student_username,
-            password_hash=get_password_hash(data.roll_no.strip()),
-            role="student",
-            name=data.name.strip(),
-            reference_id=data.roll_no.strip()
-        )
+            initial_pwd = generate_initial_password("VtStu")
+            add_student(
+                data.roll_no, data.name, data.email, data.dept, data.year,
+                data.academic_year, course=data.course, initial_password=initial_pwd
+            )
     except Exception as e:
         print(f"[Client Enroll API] Error creating student record: {e}")
 
     with _lock:
         _state["db"] = load_face_db()
 
-    return {"status": "ok", "message": f"Successfully enrolled {data.name} ({data.roll_no})!"}
+    resp_msg = (
+        f"Successfully enrolled {data.name} ({data.roll_no})! One-time initial password: {initial_pwd}"
+        if initial_pwd else f"Successfully updated enrollment for {data.name} ({data.roll_no})!"
+    )
+    resp = {"status": "ok", "message": resp_msg}
+    if initial_pwd:
+        resp["initial_password"] = initial_pwd
+    return resp
 
 # Export
 # #6 Fix: Require admin/teacher to export attendance data (strictly scoped for teachers)
@@ -1978,15 +2003,18 @@ def add_teacher(req: TeacherModel, user: dict = Depends(get_current_user)):
         if not ok_strength:
             raise HTTPException(status_code=400, detail=strength_err)
         teacher_password = req.password.strip()
+        must_change = 0
     else:
-        teacher_password = f"Vt{secrets.token_hex(4)}9"
+        teacher_password = generate_initial_password("VtFac")
+        must_change = 1
     add_user(
         username=username,
         password_hash=get_password_hash(teacher_password),
         role="teacher",
-        name=req.name.strip()
+        name=req.name.strip(),
+        must_change_password=must_change,
     )
-    return {"status": "ok", "message": f"Teacher registered successfully! Login ID: {username}, Initial Password: {teacher_password}"}
+    return {"status": "ok", "message": f"Teacher registered successfully! Login ID: {username}, Initial Password: {teacher_password}", "initial_password": teacher_password}
 
 @app.delete("/api/teachers/{username}")
 def delete_teacher(username: str, user: dict = Depends(get_current_user)):
@@ -3047,6 +3075,43 @@ async def restore_system_backup(file: UploadFile = File(...), user: dict = Depen
                 if norm == "database/attendance.db":
                     if len(raw_bytes) < 16 or raw_bytes[:16] != SQLITE_HEADER:
                         raise HTTPException(status_code=400, detail="Invalid SQLite database file in backup.")
+                    # Write to temp path and run PRAGMA integrity_check + required schema validation
+                    candidate_db = os.path.join(tmp_dir, "candidate_attendance.db")
+                    with open(candidate_db, "wb") as cdb_f:
+                        cdb_f.write(raw_bytes)
+                    check_conn = None
+                    try:
+                        check_conn = sqlite3.connect(candidate_db)
+                        integrity_rows = check_conn.execute("PRAGMA integrity_check").fetchall()
+                        if not integrity_rows or [r[0] for r in integrity_rows] != ["ok"]:
+                            raise HTTPException(status_code=400, detail="Corrupt SQLite database in backup (failed PRAGMA integrity_check).")
+                        tables = {
+                            r[0] for r in check_conn.execute(
+                                "SELECT name FROM sqlite_master WHERE type='table'"
+                            ).fetchall()
+                        }
+                        required_tables = {"users", "students", "subjects", "sessions", "attendance"}
+                        missing_tables = required_tables - tables
+                        if missing_tables:
+                            raise HTTPException(
+                                status_code=400,
+                                detail=f"Backup database missing required VisionTrack tables: {', '.join(sorted(missing_tables))}",
+                            )
+                        admin_count = check_conn.execute(
+                            "SELECT COUNT(*) FROM users WHERE role = 'admin'"
+                        ).fetchone()[0]
+                        if admin_count < 1:
+                            raise HTTPException(status_code=400, detail="Backup database contains no administrator account.")
+                    except HTTPException:
+                        raise
+                    except sqlite3.DatabaseError as dbe:
+                        raise HTTPException(status_code=400, detail=f"Corrupt SQLite database in backup: {dbe}")
+                    finally:
+                        if check_conn is not None:
+                            try:
+                                check_conn.close()
+                            except Exception:
+                                pass
                     staged_files.append((DB_FILE, raw_bytes))
                 elif norm == "database/embeddings.json":
                     try:

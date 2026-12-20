@@ -94,8 +94,15 @@ function App() {
     return () => clearInterval(iv);
   }, [user]);
 
-  // Reset tab when user changes
-  useEffect(() => { setTab('dashboard'); setTabParams(null); setMobileMenuOpen(false); }, [user?.sub]);
+  // Reset tab when user changes & prompt password change if using a temporary initial password
+  useEffect(() => {
+    setTab('dashboard');
+    setTabParams(null);
+    setMobileMenuOpen(false);
+    if (user?.must_change_password) {
+      setShowChangePassword(true);
+    }
+  }, [user?.sub, user?.must_change_password]);
 
   if (!user) return <Login theme={theme} setTheme={setTheme} />;
 
@@ -312,7 +319,7 @@ function ChangePasswordModal({ onClose, authFetch, toast, user, login }) {
       const data = await res.json();
       if (res.ok && data.status === 'ok') {
         if (data.access_token && login) {
-          login(user, data.access_token);
+          login({ ...user, must_change_password: false }, data.access_token);
         }
         toast('Password updated! All previous sessions have been signed out.', 'success');
         onClose();
@@ -331,7 +338,13 @@ function ChangePasswordModal({ onClose, authFetch, toast, user, login }) {
       <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
         <div style={{ background: 'var(--bg-sidebar)', padding: '12px 14px', borderRadius: 8, fontSize: '0.85rem', color: 'var(--text-muted)' }}>
           Logged in as: <strong>{user.name || user.sub}</strong> ({user.role})<br />
-          <span style={{ fontSize: '0.78rem' }}>Use at least 8 characters with both letters and numbers. Changing your password revokes older active sessions.</span>
+          {user.must_change_password ? (
+            <span style={{ fontSize: '0.8rem', color: '#f59e0b', fontWeight: 600 }}>
+              You are signed in with a temporary initial password. Please set a personal password now.
+            </span>
+          ) : (
+            <span style={{ fontSize: '0.78rem' }}>Use at least 8 characters with both letters and numbers. Changing your password revokes older active sessions.</span>
+          )}
         </div>
 
         {error && (

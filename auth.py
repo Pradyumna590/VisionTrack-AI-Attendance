@@ -94,6 +94,11 @@ def validate_password_strength(password: str) -> tuple[bool, str]:
     return True, ""
 
 
+def generate_initial_password(prefix: str = "Vt") -> str:
+    """Generate a cryptographically random strong initial password (>= 12 chars, letters + digits)."""
+    return f"{prefix}{secrets.token_hex(5)}9"
+
+
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     """Constant-time PBKDF2-HMAC-SHA256 verification."""
     try:

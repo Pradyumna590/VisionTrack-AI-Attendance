@@ -16,7 +16,8 @@ FACES_DIR         = os.path.join(BASE_DIR, "faces")
 DB_FILE           = os.path.join(DATABASE_DIR, "attendance.db")
 FACE_DB_JSON_PATH = os.path.join(DATABASE_DIR, "embeddings.json")   # Safe JSON format (no pickle RCE)
 FACE_DB_PATH      = os.path.join(DATABASE_DIR, "embeddings.pkl")    # Legacy local-only migration source
-JWT_SECRET_FILE   = os.path.join(DATABASE_DIR, ".jwt_secret")       # Local per-install secret (gitignored)
+JWT_SECRET_FILE             = os.path.join(DATABASE_DIR, ".jwt_secret")             # Local per-install secret (gitignored)
+INITIAL_ADMIN_PASSWORD_FILE = os.path.join(DATABASE_DIR, ".initial_admin_password") # One-time bootstrap pwd (gitignored)
 EXPORT_DIR        = os.path.join(BASE_DIR, "exports")
 SETTINGS_FILE     = os.path.join(DATABASE_DIR, "system_settings.json")
 

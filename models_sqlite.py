@@ -77,7 +77,8 @@ def init_db():
             reference_id  TEXT DEFAULT '',
             subjects      TEXT DEFAULT '[]',
             classes       TEXT DEFAULT '[]',
-            token_version INTEGER DEFAULT 1
+            token_version INTEGER DEFAULT 1,
+            must_change_password INTEGER DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS sections (
@@ -209,6 +210,10 @@ def init_db():
         conn.execute("ALTER TABLE users ADD COLUMN token_version INTEGER DEFAULT 1")
     except sqlite3.OperationalError:
         pass
+    try:
+        conn.execute("ALTER TABLE users ADD COLUMN must_change_password INTEGER DEFAULT 0")
+    except sqlite3.OperationalError:
+        pass
 
     # Ensure students with PG years are accurately categorized as M.Tech if marked B.Tech or empty
     try:
@@ -258,14 +263,42 @@ def init_db():
     except Exception as e:
         print(f"[SQLite] Failed to seed courses: {e}")
 
-    # Seed default users if 'users' table is empty
+    # Seed initial admin user ONLY on a fresh install with a random strong password (never admin123)
     try:
         count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
         if count == 0:
-            from auth import get_password_hash
+            import config as _cfg_mod
+            from auth import get_password_hash, generate_initial_password, validate_password_strength
+
+            env_admin_pwd = (os.environ.get("ADMIN_INITIAL_PASSWORD") or "").strip()
+            if env_admin_pwd and validate_password_strength(env_admin_pwd)[0]:
+                initial_admin_pwd = env_admin_pwd
+                must_change = 0
+            else:
+                initial_admin_pwd = generate_initial_password("VtAdm")
+                must_change = 1
+                try:
+                    os.makedirs(os.path.dirname(_cfg_mod.INITIAL_ADMIN_PASSWORD_FILE), exist_ok=True)
+                    with open(_cfg_mod.INITIAL_ADMIN_PASSWORD_FILE, "w", encoding="utf-8") as pwf:
+                        pwf.write(initial_admin_pwd)
+                    try:
+                        os.chmod(_cfg_mod.INITIAL_ADMIN_PASSWORD_FILE, 0o600)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+                print("=" * 68)
+                print("[VisionTrack Bootstrap] Fresh install initial admin credentials:")
+                print("  Username : admin")
+                print(f"  Password : {initial_admin_pwd}")
+                print(f"  Saved to : {_cfg_mod.INITIAL_ADMIN_PASSWORD_FILE}")
+                print("  You will be prompted to change this password on first sign-in.")
+                print("=" * 68)
+
             conn.execute(
-                "INSERT INTO users (username, password_hash, role, name, reference_id) VALUES (?, ?, ?, ?, ?)",
-                ("admin", get_password_hash("admin123"), "admin", "System Administrator", "")
+                "INSERT INTO users (username, password_hash, role, name, reference_id, must_change_password) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                ("admin", get_password_hash(initial_admin_pwd), "admin", "System Administrator", "", must_change)
             )
             conn.commit()
     except Exception as e:
@@ -391,7 +424,7 @@ def normalize_course(course: str, year: str, department: str = "") -> str:
     return c
 
 
-def add_student(roll_no, name, email="", department="", year="", academic_year="", course=""):
+def add_student(roll_no, name, email="", department="", year="", academic_year="", course="", initial_password=None):
     course = normalize_course(course, year, department)
     conn = get_conn()
     try:
@@ -406,27 +439,20 @@ def add_student(roll_no, name, email="", department="", year="", academic_year="
     finally:
         conn.close()
 
-    # Automatically create user login credentials for new student
+    # Automatically create student login with a strong random initial password (never roll_no)
     try:
-        from auth import get_password_hash
-        pass_hash = get_password_hash(str(roll_no).strip())
+        from auth import get_password_hash, generate_initial_password
+        raw_pwd = (initial_password or "").strip() or generate_initial_password("VtStu")
+        pass_hash = get_password_hash(raw_pwd)
         student_username = str(roll_no).strip().lower()
         add_user(
             username=student_username,
             password_hash=pass_hash,
             role="student",
             name=name.strip(),
-            reference_id=str(roll_no).strip()
+            reference_id=str(roll_no).strip(),
+            must_change_password=1,
         )
-        clean_name = "".join(e for e in name.lower() if e.isalnum())
-        if clean_name and clean_name != student_username:
-            add_user(
-                username=clean_name,
-                password_hash=pass_hash,
-                role="student",
-                name=name.strip(),
-                reference_id=str(roll_no).strip()
-            )
     except Exception as e:
         print(f"[Auto Credential Creation] Notice: {e}")
 
@@ -1277,14 +1303,15 @@ def get_user(username):
         return d
     return None
 
-def add_user(username, password_hash, role, name, reference_id="", subjects=None, classes=None):
+def add_user(username, password_hash, role, name, reference_id="", subjects=None, classes=None, must_change_password=0):
     conn = get_conn()
     subjects_str = json.dumps(subjects or [])
     classes_str = json.dumps(classes or [])
     try:
         conn.execute(
-            "INSERT INTO users (username, password_hash, role, name, reference_id, subjects, classes) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (username, password_hash, role, name, reference_id, subjects_str, classes_str)
+            "INSERT INTO users (username, password_hash, role, name, reference_id, subjects, classes, must_change_password) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (username, password_hash, role, name, reference_id, subjects_str, classes_str, int(bool(must_change_password)))
         )
         conn.commit()
         return True

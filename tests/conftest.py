@@ -37,6 +37,7 @@ def isolated_env(tmp_path, monkeypatch):
     emb_json = str(db_dir / "embeddings.json")
     emb_pkl = str(db_dir / "embeddings.pkl")
     settings_file = str(db_dir / "system_settings.json")
+    init_admin_pw_file = str(db_dir / ".initial_admin_password")
 
     with open(emb_json, "w", encoding="utf-8") as f:
         json.dump({}, f)
@@ -50,6 +51,7 @@ def isolated_env(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "FACE_DB_JSON_PATH", emb_json)
     monkeypatch.setattr(config, "FACE_DB_PATH", emb_pkl)
     monkeypatch.setattr(config, "SETTINGS_FILE", settings_file)
+    monkeypatch.setattr(config, "INITIAL_ADMIN_PASSWORD_FILE", init_admin_pw_file)
     monkeypatch.setattr(config, "EXPORT_DIR", str(export_dir))
 
     monkeypatch.setattr(models_sqlite, "DB_FILE", db_file)

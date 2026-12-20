@@ -21,9 +21,9 @@ Full-stack AI-powered college attendance management system built with **FastAPI*
 ## Security & Privacy Architecture
 
 - **No Hardcoded Public Secret:** JWT signing keys load from `JWT_SECRET_KEY` (or `.env`); if unset, a unique 256-bit secret is auto-generated locally in gitignored `database/.jwt_secret`.
-- **Strict Password Verification & Rate Limiting:** Constant-time PBKDF2-HMAC-SHA256 password verification (`hmac.compare_digest`), sliding-window login rate limiting (`429 Too Many Requests` after 5 failed attempts / 5 min), password complexity enforcement (`>= 8` chars with letter & number), and immediate JWT revocation via `token_version` whenever a password is changed.
+- **Strict Password Verification & Campus-Safe Rate Limiting:** Constant-time PBKDF2-HMAC-SHA256 password verification (`hmac.compare_digest`), per-account sliding-window login rate limiting (`429 Too Many Requests` after 5 failed attempts on a target account so shared campus Wi-Fi NAT IPs aren't locked out), password complexity enforcement (`>= 8` chars with letter & number), random strong initial passwords for fresh installs & newly enrolled users (with first-login password change prompt), and immediate JWT revocation via `token_version` whenever a password is changed.
 - **Protected Media & Camera Streams:** Student face thumbnails (`/api/faces/{roll_no}/{filename}`) and live camera streams (`/video_feed`, `/enrollment_feed`) require valid authentication and role/class authorization.
-- **Safe JSON Embeddings & Validated Backups:** Face embeddings are stored in validated JSON (`database/embeddings.json`) instead of unsafe `pickle` files. Backup restore strictly allowlists and validates each ZIP member (SQLite magic header, JSON embedding schema, decodable face images) to prevent Zip Slip, arbitrary file overwrite, and deserialization RCE.
+- **Safe JSON Embeddings & Integrity-Checked Backups:** Face embeddings are stored in validated JSON (`database/embeddings.json`) instead of unsafe `pickle` files. Backup restore strictly allowlists and validates each ZIP member — including running SQLite `PRAGMA integrity_check` and required schema checks before replacing the live DB, JSON embedding schema validation, and image decoding — to prevent Zip Slip, corrupt DB overwrites, and deserialization RCE.
 - **Server-Enforced Recognition Policy:** The canonical ArcFace cosine-distance threshold (`0.53`, configurable by Admin in Settings) and anti-spoofing toggle are enforced solely on the server; per-request client overrides are ignored.
 - **Biometric Data & Deletion Notice:** Face images (`faces/`) and embeddings (`database/embeddings.json`) are stored locally on disk unencrypted by default and excluded from Git. Deleting a student via Admin Management permanently removes their SQLite record, login credentials, face embeddings, and thumbnail directory. For production deployments, run behind HTTPS, enable disk-level encryption, and collect institutional student consent prior to enrollment.
 
@@ -77,7 +77,7 @@ Run the server:
 python fastapi_app.py
 ```
 Open **http://127.0.0.1:8000** in your browser.
-On a fresh database, an initial `admin` account is seeded — change its password immediately via **Settings -> Change Password**.
+On a fresh database, VisionTrack generates a random strong initial password for `admin` (printed once to the console and saved to gitignored `database/.initial_admin_password`, or set via `ADMIN_INITIAL_PASSWORD`) and prompts for a password change on first sign-in. Newly enrolled students and faculty also receive one-time random strong initial passwords rather than roll numbers or usernames.
 
 ### 2. Docker Deployment
 ```bash

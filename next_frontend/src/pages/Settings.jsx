@@ -161,7 +161,7 @@ export default function Settings({ user, toast, authFetch }) {
       const data = await res.json();
       if (res.ok && data.status === 'ok') {
         if (data.access_token) {
-          login(user, data.access_token);
+          login({ ...user, must_change_password: false }, data.access_token);
         }
         toast('Password updated! Previous sessions have been signed out.', 'success');
         setPasswords({ old_password: '', new_password: '', confirm_password: '' });

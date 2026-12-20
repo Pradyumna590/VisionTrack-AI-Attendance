@@ -58,6 +58,23 @@ def test_enrollment_rejects_spoof_photos(isolated_env, monkeypatch):
     assert "liveness" in message.lower() or "spoof" in message.lower()
 
 
+def test_enrollment_respects_liveness_strictness_setting(isolated_env, monkeypatch):
+    """Enrollment must read 'liveness_strictness' (not 'spoof_strictness') from settings."""
+    config.save_settings({"anti_spoofing": True, "liveness_strictness": "high"})
+    fake_frame = np.full((240, 240, 3), 128, dtype=np.uint8)
+    observed = {}
+
+    monkeypatch.setattr(enroll, "detect_faces", lambda img: [{"box": [50, 50, 100, 100], "confidence": 0.99}])
+
+    def spy_liveness(crop, strictness="medium", full_frame=None, face_box=None):
+        observed["strictness"] = strictness
+        return {"is_live": False, "score": 0.1, "reason": "Spoof"}
+
+    monkeypatch.setattr(enroll, "check_face_liveness", spy_liveness)
+    enroll.enroll_student_from_images("Strict Test", "25CS888", [fake_frame], force=False)
+    assert observed.get("strictness") == "high"
+
+
 def test_qr_transcript_signing_and_verification_endpoint(client, isolated_env, login_as):
     """Issue #8: PDF transcripts use real HMAC-SHA256 tokens verified by /api/reports/verify."""
     claims = {

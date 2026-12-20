@@ -204,3 +204,110 @@ def test_password_change_enforces_strength_and_revokes_old_token(client, login_a
     assert client.post("/api/auth/login", json={"username": "admin", "password": "admin"}).status_code == 401
     # New password logs in cleanly
     assert login_as("admin", "NewStrongPass99")
+
+
+def test_fresh_install_generates_random_admin_password_not_admin123(tmp_path, monkeypatch):
+    """Fresh install must NEVER seed admin123; must generate random password with must_change_password=True."""
+    import config
+    import models_sqlite
+    from fastapi.testclient import TestClient
+
+    fresh_dir = tmp_path / "fresh_db"
+    fresh_dir.mkdir(parents=True, exist_ok=True)
+    fresh_db = str(fresh_dir / "attendance.db")
+    fresh_pw_file = str(fresh_dir / ".initial_admin_password")
+
+    monkeypatch.delenv("ADMIN_INITIAL_PASSWORD", raising=False)
+    monkeypatch.setattr(config, "DB_FILE", fresh_db)
+    monkeypatch.setattr(config, "INITIAL_ADMIN_PASSWORD_FILE", fresh_pw_file)
+    monkeypatch.setattr(models_sqlite, "DB_FILE", fresh_db)
+    monkeypatch.setattr(fastapi_app, "DB_FILE", fresh_db)
+    monkeypatch.setattr(fastapi_app, "warmup_arcface", lambda: None)
+    import liveness
+    monkeypatch.setattr(liveness, "warmup_liveness", lambda: None)
+
+    models_sqlite.init_db()
+    fastapi_app.reset_login_rate_limiter()
+
+    assert os.path.isfile(fresh_pw_file)
+    generated_pwd = open(fresh_pw_file, "r", encoding="utf-8").read().strip()
+    assert generated_pwd != "admin123"
+    assert len(generated_pwd) >= 12
+
+    with TestClient(fastapi_app.app) as c:
+        # admin123 must fail
+        assert c.post("/api/auth/login", json={"username": "admin", "password": "admin123"}).status_code == 401
+        # Generated random password logs in and flags must_change_password
+        r_ok = c.post("/api/auth/login", json={"username": "admin", "password": generated_pwd})
+        assert r_ok.status_code == 200
+        body = r_ok.json()
+        assert body["user"]["must_change_password"] is True
+        tok = body["access_token"]
+        # After changing password, must_change_password clears to False
+        r_chg = c.post(
+            "/api/auth/change-password",
+            headers={"Authorization": f"Bearer {tok}"},
+            json={"old_password": generated_pwd, "new_password": "CustomAdminPass99"},
+        )
+        assert r_chg.status_code == 200
+        r_login2 = c.post("/api/auth/login", json={"username": "admin", "password": "CustomAdminPass99"})
+        assert r_login2.status_code == 200
+        assert r_login2.json()["user"]["must_change_password"] is False
+
+
+def test_new_student_gets_random_password_not_roll_number(client):
+    """Newly created students must NOT have their roll number as password."""
+    import models_sqlite
+
+    models_sqlite.add_student(
+        "25CS777", "Charlie Random", "charlie@test.edu", "CSE", "1st Year", "2025-2026",
+        course="B.Tech", initial_password="VtStuRandom99",
+    )
+    # Roll number as password must fail
+    assert client.post("/api/auth/login", json={"username": "25cs777", "password": "25CS777"}).status_code == 401
+    assert client.post("/api/auth/login", json={"username": "25cs777", "password": "25cs777"}).status_code == 401
+    # Clean-name duplicate user account must not exist
+    assert models_sqlite.get_user("charlierandom") is None
+    # Assigned random initial password logs in with must_change_password=True
+    r_ok = client.post("/api/auth/login", json={"username": "25cs777", "password": "VtStuRandom99"})
+    assert r_ok.status_code == 200
+    assert r_ok.json()["user"]["must_change_password"] is True
+
+
+def test_corrupt_sqlite_with_valid_header_rejected_without_breaking_app(client, login_as):
+    """Corrupt DB file with valid 16-byte SQLite header must fail PRAGMA integrity_check and leave live DB intact."""
+    admin_tok = login_as("admin", "AdminPass123")
+    headers = {"Authorization": f"Bearer {admin_tok}"}
+
+    z_corrupt = io.BytesIO()
+    garbage_db = b"SQLite format 3\x00" + os.urandom(4096)
+    with zipfile.ZipFile(z_corrupt, "w") as zf:
+        zf.writestr("database/attendance.db", garbage_db)
+    z_corrupt.seek(0)
+
+    r_bad = client.post("/api/backup/restore", headers=headers, files={"file": ("corrupt.zip", z_corrupt, "application/zip")})
+    assert r_bad.status_code == 400
+
+    # Live database must still work cleanly (no 500 error)
+    r_login = client.post("/api/auth/login", json={"username": "admin", "password": "AdminPass123"})
+    assert r_login.status_code == 200
+
+
+def test_rate_limit_is_per_account_and_does_not_lock_out_campus_wifi_ip(client, login_as):
+    """20 failed logins on unrelated accounts from the same NAT/campus IP must NOT block a legitimate user."""
+    fastapi_app.reset_login_rate_limiter()
+    for i in range(20):
+        r = client.post("/api/auth/login", json={"username": f"typo_user_{i}", "password": "WrongPassword1"})
+        assert r.status_code == 401
+
+    # Legitimate user sharing the same IP can still log in cleanly
+    tok = login_as("teacher_cse", "TeachPass456")
+    assert tok
+
+    # Targeted brute-force against a single account still locks ONLY that account after 5 failures
+    for _ in range(5):
+        assert client.post("/api/auth/login", json={"username": "admin", "password": "WrongPassword1"}).status_code == 401
+    assert client.post("/api/auth/login", json={"username": "admin", "password": "WrongPassword1"}).status_code == 429
+    # Meanwhile another user on the same IP is STILL unaffected
+    assert login_as("25cs001", "StudentPass1")
+
